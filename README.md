@@ -1,2 +1,35 @@
-# ply
-Desktop chess game review. Open a PGN and grade it with any UCI engine. Linux AppImage for openSUSE.
+# Ply
+
+Desktop chess game review. Open a PGN, pick any UCI engine, and grade the moves.
+
+The window is Python and Tk. It does not use a browser.
+
+## Run the AppImage
+
+Download `Ply-x86_64.AppImage` from the [releases](https://github.com/jtjumper/ply/releases).
+
+```sh
+chmod +x Ply-x86_64.AppImage
+./Ply-x86_64.AppImage
+```
+
+On openSUSE without FUSE:
+
+```sh
+./Ply-x86_64.AppImage --appimage-extract-and-run
+```
+
+Stockfish 18 is included. **Add engine** points at any other UCI program, such as `/usr/bin/stockfish` or a Lc0 build. **UCI options** reads that engine's settings (Hash, Threads, Elo, and so on).
+
+Arrow keys step through the game. F flips the board.
+
+## Source
+
+Python 3.10 or newer, Tk, and `python-chess`.
+
+```sh
+pip install -r requirements.txt
+python ply_app.py
+```
+
+`sh build-appimage.sh` produces `Ply-x86_64.AppImage` on x86_64 Linux. Stockfish 18 is GPLv3.
