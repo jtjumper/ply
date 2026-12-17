@@ -1,4 +1,4 @@
-name: AppImage
+name: Release
 
 on:
   push:
@@ -24,16 +24,68 @@ jobs:
           python3 -m pip install python-chess 'PySide6-Essentials==6.8.2.1' pyinstaller
       - name: Build
         run: sh build-appimage.sh
-      - name: Publish
-        uses: softprops/action-gh-release@v2
+      - uses: actions/upload-artifact@v4
         with:
-          tag_name: v0.2.0
-          name: Ply 0.2.0
+          name: linux
+          path: Ply-x86_64.AppImage
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install python-chess PySide6-Essentials==6.8.2.1 pyinstaller
+      - name: Build
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://github.com/official-stockfish/Stockfish/releases/download/sf_18/stockfish-windows-x86-64-avx2.zip" -OutFile sf18.zip
+          Expand-Archive sf18.zip -DestinationPath sf
+          $exe = Get-ChildItem -Recurse sf -Filter *.exe | Select-Object -First 1
+          Copy-Item $exe.FullName stockfish.exe
+          python -m PyInstaller --noconfirm --clean --name ply --onedir --windowed `
+            --add-binary "stockfish.exe;." `
+            --hidden-import ply_lib `
+            --collect-all PySide6 `
+            --collect-all shiboken6 `
+            ply_app.py
+          if (-not (Test-Path dist\ply\stockfish.exe) -and (Test-Path dist\ply\_internal\stockfish.exe)) {
+            Copy-Item dist\ply\_internal\stockfish.exe dist\ply\stockfish.exe
+          }
+          if (-not (Test-Path dist\ply\ply.exe)) { throw "ply.exe was not built" }
+          if (-not (Test-Path dist\ply\stockfish.exe)) { throw "stockfish.exe was not bundled" }
+          Compress-Archive -Path dist\ply\* -DestinationPath Ply-windows-x86_64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: Ply-windows-x86_64.zip
+
+  publish:
+    needs: [appimage, windows]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.3.0
+          name: Ply 0.3.0
           make_latest: true
-          files: Ply-x86_64.AppImage
+          files: |
+            dist/Ply-x86_64.AppImage
+            dist/Ply-windows-x86_64.zip
           body: |
-            Linux AppImage for x86_64. On openSUSE, mark it executable and run it.
+            Linux: download `Ply-x86_64.AppImage`, mark it executable, and run it.
             If FUSE is missing: `./Ply-x86_64.AppImage --appimage-extract-and-run`
 
-            The window is Qt (PySide6). The build includes Stockfish 18 (GPLv3).
+            Windows: unzip `Ply-windows-x86_64.zip` and run `ply.exe`.
+            The build targets 64-bit Windows with AVX2.
+
+            The window is Qt (PySide6). Stockfish 18 is included (GPLv3).
             Add any other UCI engine from the file picker.

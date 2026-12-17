@@ -130,13 +130,15 @@ QListWidget::item:selected {{ background: {BRASS}; color: {INK}; }}
 
 
 def bundled_stockfish() -> Path | None:
+    names = ("stockfish.exe", "stockfish") if os.name == "nt" else ("stockfish",)
     roots = [Path(sys.executable).resolve().parent] if getattr(sys, "frozen", False) else [Path(__file__).resolve().parent]
     if getattr(sys, "frozen", False):
         roots.append(Path(sys.executable).resolve().parent / "_internal")
     for root in roots:
-        path = root / "stockfish"
-        if path.is_file() and os.access(path, os.X_OK):
-            return path
+        for name in names:
+            path = root / name
+            if path.is_file() and (os.name == "nt" or os.access(path, os.X_OK)):
+                return path
     return None
 
 

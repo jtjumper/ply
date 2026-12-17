@@ -19,6 +19,10 @@ On openSUSE without FUSE:
 ./Ply-x86_64.AppImage --appimage-extract-and-run
 ```
 
+## Windows
+
+Unzip `Ply-windows-x86_64.zip` from the same [releases](https://github.com/jtjumper/ply/releases) page and run `ply.exe`. It is a 64-bit build and needs AVX2.
+
 Stockfish 18 is included. **Add engine** points at any other UCI program, such as `/usr/bin/stockfish` or a Lc0 build. **UCI options** reads that engine's settings (Hash, Threads, Elo, and so on).
 
 Arrow keys step through the game. F flips the board.
