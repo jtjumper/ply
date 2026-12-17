@@ -36,4 +36,4 @@ pip install -r requirements.txt
 python ply_app.py
 ```
 
-`sh build-appimage.sh` produces `Ply-x86_64.AppImage` on x86_64 Linux. Stockfish 18 is GPLv3.
+`sh build-appimage.sh` produces `Ply-x86_64.AppImage` on x86_64 Linux. Stockfish 18 is GPLv3. The piece drawings are Colin M.L. Burnett's Staunton set, CC BY-SA 3.0.

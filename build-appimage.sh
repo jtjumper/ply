@@ -11,6 +11,8 @@ fi
 python3 -m PyInstaller --noconfirm --clean --name ply --onedir \
   --add-binary "stockfish:." \
   --hidden-import ply_lib \
+  --hidden-import pieces \
+  --hidden-import PySide6.QtSvg \
   --collect-all PySide6 \
   --collect-all shiboken6 \
   ply_app.py

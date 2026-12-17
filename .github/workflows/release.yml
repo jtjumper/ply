@@ -50,6 +50,8 @@ jobs:
           python -m PyInstaller --noconfirm --clean --name ply --onedir --windowed `
             --add-binary "stockfish.exe;." `
             --hidden-import ply_lib `
+            --hidden-import pieces `
+            --hidden-import PySide6.QtSvg `
             --collect-all PySide6 `
             --collect-all shiboken6 `
             ply_app.py
@@ -74,8 +76,8 @@ jobs:
           merge-multiple: true
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.3.0
-          name: Ply 0.3.0
+          tag_name: v0.3.1
+          name: Ply 0.3.1
           make_latest: true
           files: |
             dist/Ply-x86_64.AppImage

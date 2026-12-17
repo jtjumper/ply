@@ -10,7 +10,7 @@ import threading
 from pathlib import Path
 
 import chess
-from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QByteArray, QEvent, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -18,6 +18,7 @@ from PySide6.QtGui import (
     QPen,
     QPolygonF,
 )
+from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -38,6 +39,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from pieces import PIECES
 from ply_lib import (
     LABELS,
     MARKS,
@@ -68,20 +70,15 @@ LAST = "#c9a227"
 BLUNDER = "#e15d4a"
 ARROW = "#3ecf8e"
 
-GLYPH = {
-    "K": "♔",
-    "Q": "♕",
-    "R": "♖",
-    "B": "♗",
-    "N": "♘",
-    "P": "♙",
-    "k": "♚",
-    "q": "♛",
-    "r": "♜",
-    "b": "♝",
-    "n": "♞",
-    "p": "♟",
-}
+_PIECE_RENDERERS: dict[str, QSvgRenderer] = {}
+
+
+def piece_renderer(symbol: str) -> QSvgRenderer:
+    renderer = _PIECE_RENDERERS.get(symbol)
+    if renderer is None:
+        renderer = QSvgRenderer(QByteArray(PIECES[symbol].encode()))
+        _PIECE_RENDERERS[symbol] = renderer
+    return renderer
 
 CONFIG = Path.home() / ".config" / "ply" / "config.json"
 DEPTHS = (8, 10, 12, 14, 16, 18, 20)
@@ -650,6 +647,7 @@ class App(QMainWindow):
 
     def paint_board(self, painter: QPainter) -> None:
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
         width = max(self.board.width(), 64)
         height = max(self.board.height(), 64)
         painter.fillRect(0, 0, width, height, QColor(INK))
@@ -663,7 +661,6 @@ class App(QMainWindow):
             move = self.game.moves[self.cursor]
             last = {chess.parse_square(move.from_sq), chess.parse_square(move.to_sq)}
         king = board.king(board.turn) if board.is_check() else None
-        piece_font = QFont("DejaVu Sans", max(12, int(square * 0.55)))
         coord_font = QFont("DejaVu Sans", 9)
         for rank in range(8):
             for file in range(8):
@@ -681,15 +678,10 @@ class App(QMainWindow):
                 painter.fillRect(x0, y0, square, square, QColor(color))
                 piece = board.piece_at(sq)
                 if piece:
-                    glyph = GLYPH[piece.symbol()]
-                    rect = QRectF(x0, y0, square, square)
-                    painter.setFont(piece_font)
-                    outline = "#fffaf3" if piece.color == chess.BLACK else INK
-                    painter.setPen(QColor(outline))
-                    for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-                        painter.drawText(rect.translated(dx, dy), Qt.AlignmentFlag.AlignCenter, glyph)
-                    painter.setPen(QColor(INK if piece.color == chess.BLACK else "#fffaf3"))
-                    painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, glyph)
+                    inset = square * 0.06
+                    piece_renderer(piece.symbol()).render(
+                        painter, QRectF(x0 + inset, y0 + inset, square - 2 * inset, square - 2 * inset)
+                    )
                 painter.setFont(coord_font)
                 painter.setPen(QColor(DARK if light else LIGHT))
                 if file == 0:
