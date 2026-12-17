@@ -2,7 +2,7 @@
 # Build Ply-x86_64.AppImage from this directory.
 set -eu
 cd "$(dirname "$0")"
-python3 -m pip install --user python-chess pyinstaller
+python3 -m pip install --user python-chess 'PySide6-Essentials==6.8.2.1' pyinstaller
 if [ ! -x ./stockfish ]; then
   curl -fsSL -o /tmp/sf18.tar "https://github.com/official-stockfish/Stockfish/releases/download/sf_18/stockfish-ubuntu-x86-64-avx2.tar"
   tar -xOf /tmp/sf18.tar stockfish/stockfish-ubuntu-x86-64-avx2 > ./stockfish
@@ -11,6 +11,8 @@ fi
 python3 -m PyInstaller --noconfirm --clean --name ply --onedir \
   --add-binary "stockfish:." \
   --hidden-import ply_lib \
+  --collect-all PySide6 \
+  --collect-all shiboken6 \
   ply_app.py
 APP=Ply.AppDir
 rm -rf "$APP"
@@ -44,8 +46,6 @@ PY
 cat > "$APP/AppRun" << 'EOF'
 #!/bin/sh
 HERE=$(dirname "$(readlink -f "$0")")
-export TCL_LIBRARY="${TCL_LIBRARY:-$HERE/usr/ply/_internal/tcl8.6}"
-export TK_LIBRARY="${TK_LIBRARY:-$HERE/usr/ply/_internal/tk8.6}"
 exec "$HERE/usr/ply/ply" "$@"
 EOF
 chmod +x "$APP/AppRun"

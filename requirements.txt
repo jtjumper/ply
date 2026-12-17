@@ -1,1 +1,2 @@
 python-chess==1.11.2
+PySide6-Essentials==6.8.2.1

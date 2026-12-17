@@ -1,19 +1,44 @@
-"""Ply: a desktop chess game review. Tk, no browser."""
+"""Ply: a desktop chess game review. Qt via PySide6, no browser."""
 
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 import threading
-import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
 
 import chess
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QPainter,
+    QPen,
+    QPolygonF,
+)
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QFileDialog,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QTextEdit,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
 
 from ply_lib import (
-    KEY,
     LABELS,
     MARKS,
     PRIMARY_OPTIONS,
@@ -41,6 +66,7 @@ LIGHT = "#f0d9b5"
 DARK = "#b58863"
 LAST = "#c9a227"
 BLUNDER = "#e15d4a"
+ARROW = "#3ecf8e"
 
 GLYPH = {
     "K": "♔",
@@ -59,6 +85,48 @@ GLYPH = {
 
 CONFIG = Path.home() / ".config" / "ply" / "config.json"
 DEPTHS = (8, 10, 12, 14, 16, 18, 20)
+
+STYLESHEET = f"""
+QMainWindow, QDialog, QWidget {{
+    background: {INK};
+    color: {IVORY};
+    font-family: "DejaVu Sans";
+    font-size: 13px;
+}}
+QLabel {{ background: transparent; color: {IVORY}; }}
+QPushButton {{
+    background: {PANEL};
+    color: {IVORY};
+    border: none;
+    padding: 8px 12px;
+}}
+QPushButton:hover {{ background: {LINE}; }}
+QPushButton#brass {{
+    background: {BRASS};
+    color: {INK};
+    font-weight: 600;
+}}
+QPushButton#brass:hover {{ background: #f0b86a; }}
+QComboBox, QLineEdit, QTextEdit, QListWidget, QTreeWidget {{
+    background: {INK2};
+    color: {IVORY};
+    border: 1px solid {LINE};
+    padding: 4px;
+    selection-background-color: #4a3b28;
+    selection-color: {IVORY};
+}}
+QComboBox::drop-down {{ border: none; width: 18px; }}
+QTreeWidget {{ border: none; }}
+QHeaderView::section {{
+    background: {PANEL};
+    color: {DIM};
+    border: none;
+    padding: 4px 6px;
+}}
+QCheckBox {{ background: transparent; spacing: 8px; }}
+QTreeWidget::item:selected {{ background: #4a3b28; color: {IVORY}; }}
+QListWidget::item:selected {{ background: {BRASS}; color: {INK}; }}
+"""
 
 
 def bundled_stockfish() -> Path | None:
@@ -95,29 +163,77 @@ def save_config(data: dict) -> None:
     CONFIG.write_text(json.dumps(data, indent=2))
 
 
-class App(tk.Tk):
+class BoardView(QWidget):
+    def __init__(self, app: "App") -> None:
+        super().__init__()
+        self.app = app
+        self.setMinimumSize(360, 360)
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        self.app.paint_board(painter)
+        painter.end()
+
+
+class EvalBar(QWidget):
+    def __init__(self, app: "App") -> None:
+        super().__init__()
+        self.app = app
+        self.setFixedWidth(22)
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        self.app.paint_eval(painter)
+        painter.end()
+
+
+class GraphView(QWidget):
+    def __init__(self, app: "App") -> None:
+        super().__init__()
+        self.app = app
+        self.setFixedHeight(88)
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        self.app.paint_graph(painter)
+        painter.end()
+
+    def mousePressEvent(self, event) -> None:
+        self.app.graph_click(event.position().x())
+
+
+class App(QMainWindow):
+    progress_sig = Signal(object, int, int)
+    done_sig = Signal(bool)
+    error_sig = Signal(str)
+
     def __init__(self) -> None:
         super().__init__()
-        self.title("Ply")
-        self.geometry("1180x760")
-        self.minsize(880, 640)
-        self.configure(bg=INK)
+        self.setWindowTitle("Ply")
+        self.resize(1180, 760)
+        self.setMinimumSize(880, 640)
+        host = QApplication.instance()
+        if host is not None:
+            host.setStyle("Fusion")
+            if not host.styleSheet():
+                host.setStyleSheet(STYLESHEET)
         self.config_data = load_config()
         self.games: list[GameData] = []
         self.game_index = 0
         self.cursor = -1
         self.reviews: list[ReviewMove] | None = None
         self.flip = False
-        self.show_best = tk.BooleanVar(value=True)
+        self.show_best = True
         self.stop_flag = threading.Event()
         self.worker: threading.Thread | None = None
+        self._filling = False
         self._build()
-        self.bind("<Left>", lambda _e: self.go(self.cursor - 1))
-        self.bind("<Right>", lambda _e: self.go(self.cursor + 1))
-        self.bind("<Home>", lambda _e: self.go(-1))
-        self.bind("<End>", lambda _e: self.go(len(self.game.moves) - 1 if self.game else -1))
-        self.bind("f", lambda _e: self.toggle_flip())
-        self.protocol("WM_DELETE_WINDOW", self.destroy)
+        self.progress_sig.connect(self._on_progress, Qt.ConnectionType.QueuedConnection)
+        self.done_sig.connect(self._on_done, Qt.ConnectionType.QueuedConnection)
+        self.error_sig.connect(self._on_error, Qt.ConnectionType.QueuedConnection)
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
 
     @property
     def game(self) -> GameData | None:
@@ -126,134 +242,191 @@ class App(tk.Tk):
         return self.games[min(self.game_index, len(self.games) - 1)]
 
     def _build(self) -> None:
-        style = ttk.Style(self)
-        style.theme_use("clam")
-        style.configure(".", background=INK, foreground=IVORY, fieldbackground=INK2, bordercolor=LINE)
-        style.configure("TFrame", background=INK)
-        style.configure("TLabel", background=INK, foreground=IVORY)
-        style.configure("TButton", background=PANEL, foreground=IVORY, padding=8, borderwidth=0)
-        style.map("TButton", background=[("active", LINE)])
-        style.configure("Brass.TButton", background=BRASS, foreground=INK, padding=8)
-        style.map("Brass.TButton", background=[("active", "#f0b86a")])
-        style.configure("TCombobox", fieldbackground=INK2, background=INK2, foreground=IVORY, arrowcolor=IVORY)
-        style.configure("TCheckbutton", background=INK, foreground=IVORY)
-        style.configure("Treeview", background=INK2, fieldbackground=INK2, foreground=IVORY, rowheight=26, borderwidth=0)
-        style.configure("Treeview.Heading", background=PANEL, foreground=DIM)
-        style.map("Treeview", background=[("selected", "#4a3b28")], foreground=[("selected", IVORY)])
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(12, 10, 12, 12)
+        root.setSpacing(10)
 
-        bar = ttk.Frame(self)
-        bar.pack(fill="x", padx=12, pady=10)
-        ttk.Button(bar, text="Open PGN", command=self.open_pgn).pack(side="left", padx=(0, 8))
-        self.engine_box = ttk.Combobox(bar, state="readonly", width=28)
-        self.engine_box.pack(side="left")
-        self.engine_box.bind("<<ComboboxSelected>>", self._select_engine)
-        ttk.Button(bar, text="Add engine", command=self.add_engine).pack(side="left", padx=8)
-        ttk.Button(bar, text="Remove", command=self.remove_engine).pack(side="left")
-        ttk.Button(bar, text="UCI options", command=self.edit_options).pack(side="left", padx=8)
-        self.depth_box = ttk.Combobox(bar, state="readonly", width=6, values=[str(d) for d in DEPTHS])
-        self.depth_box.set(str(self.config_data.get("depth", 14)))
-        self.depth_box.pack(side="left", padx=(8, 0))
-        self.depth_box.bind("<<ComboboxSelected>>", self._save_depth)
-        self.review_btn = ttk.Button(bar, text="Review", style="Brass.TButton", command=self.toggle_review)
-        self.review_btn.pack(side="left", padx=8)
-        ttk.Button(bar, text="Export PGN", command=self.export_pgn).pack(side="left")
-        self._refresh_engines()
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        open_btn = QPushButton("Open PGN")
+        open_btn.clicked.connect(self.open_pgn)
+        bar.addWidget(open_btn)
+        self.engine_box = QComboBox()
+        self.engine_box.setMinimumWidth(220)
+        self.engine_box.currentIndexChanged.connect(self._select_engine)
+        bar.addWidget(self.engine_box)
+        add_btn = QPushButton("Add engine")
+        add_btn.clicked.connect(self.add_engine)
+        bar.addWidget(add_btn)
+        remove_btn = QPushButton("Remove")
+        remove_btn.clicked.connect(self.remove_engine)
+        bar.addWidget(remove_btn)
+        options_btn = QPushButton("UCI options")
+        options_btn.clicked.connect(self.edit_options)
+        bar.addWidget(options_btn)
+        self.depth_box = QComboBox()
+        self.depth_box.addItems([str(depth) for depth in DEPTHS])
+        self.depth_box.setFixedWidth(72)
+        wanted = str(self.config_data.get("depth", 14))
+        self.depth_box.setCurrentText(wanted if wanted in [str(d) for d in DEPTHS] else "14")
+        self.depth_box.currentTextChanged.connect(self._save_depth)
+        bar.addWidget(self.depth_box)
+        self.review_btn = QPushButton("Review")
+        self.review_btn.setObjectName("brass")
+        self.review_btn.clicked.connect(self.toggle_review)
+        bar.addWidget(self.review_btn)
+        export_btn = QPushButton("Export PGN")
+        export_btn.clicked.connect(self.export_pgn)
+        bar.addWidget(export_btn)
+        bar.addStretch(1)
+        root.addLayout(bar)
 
-        body = ttk.Frame(self)
-        body.pack(fill="both", expand=True, padx=12, pady=(0, 12))
-        left = ttk.Frame(body)
-        left.pack(side="left", fill="both", expand=True)
-        self.eval_bar = tk.Canvas(left, width=22, bg=INK, highlightthickness=0)
-        self.eval_bar.pack(side="left", fill="y", padx=(0, 8))
-        board_wrap = ttk.Frame(left)
-        board_wrap.pack(side="left", fill="both", expand=True)
-        self.board = tk.Canvas(board_wrap, bg=INK, highlightthickness=0)
-        self.board.pack(fill="both", expand=True)
-        self.board.bind("<Configure>", lambda _e: self.draw())
-        controls = ttk.Frame(board_wrap)
-        controls.pack(fill="x", pady=(8, 0))
-        for text, cmd in (
+        body = QHBoxLayout()
+        body.setSpacing(12)
+        left = QWidget()
+        left_layout = QHBoxLayout(left)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setSpacing(8)
+        self.eval_bar = EvalBar(self)
+        left_layout.addWidget(self.eval_bar)
+        board_col = QVBoxLayout()
+        board_col.setSpacing(8)
+        self.board = BoardView(self)
+        board_col.addWidget(self.board, 1)
+        controls = QHBoxLayout()
+        controls.setSpacing(6)
+        for text, slot in (
             ("Start", lambda: self.go(-1)),
             ("Back", lambda: self.go(self.cursor - 1)),
             ("Forward", lambda: self.go(self.cursor + 1)),
             ("End", lambda: self.go(len(self.game.moves) - 1 if self.game else -1)),
             ("Flip", self.toggle_flip),
         ):
-            ttk.Button(controls, text=text, command=cmd).pack(side="left", padx=(0, 6))
-        ttk.Checkbutton(controls, text="Best move", variable=self.show_best, command=self.draw).pack(side="left", padx=8)
+            button = QPushButton(text)
+            button.clicked.connect(slot)
+            controls.addWidget(button)
+        self.best_box = QCheckBox("Best move")
+        self.best_box.setChecked(True)
+        self.best_box.toggled.connect(self._toggle_best)
+        controls.addWidget(self.best_box)
+        controls.addStretch(1)
+        board_col.addLayout(controls)
+        left_layout.addLayout(board_col, 1)
+        body.addWidget(left, 1)
 
-        right = ttk.Frame(body, width=360)
-        right.pack(side="right", fill="y", padx=(12, 0))
-        right.pack_propagate(False)
-        self.title_label = ttk.Label(right, text="No game", font=("DejaVu Sans", 16, "bold"))
-        self.title_label.pack(anchor="w")
-        self.players = ttk.Label(right, text="", foreground=DIM)
-        self.players.pack(anchor="w", pady=(2, 8))
-        self.white_acc = ttk.Label(right, text="White")
-        self.white_acc.pack(anchor="w")
-        self.black_acc = ttk.Label(right, text="Black")
-        self.black_acc.pack(anchor="w", pady=(0, 8))
-        self.comment = tk.Text(
-            right, height=5, wrap="word", bg=INK2, fg=IVORY, insertbackground=IVORY,
-            relief="flat", padx=8, pady=8, font=("DejaVu Sans", 11),
-        )
-        self.comment.pack(fill="x")
-        self.comment.configure(state="disabled")
-        self.graph = tk.Canvas(right, height=88, bg=INK2, highlightthickness=0)
-        self.graph.pack(fill="x", pady=8)
-        self.graph.bind("<Button-1>", self._graph_click)
-        cols = ("mark", "move")
-        self.tree = ttk.Treeview(right, columns=cols, show="headings", selectmode="browse")
-        self.tree.heading("mark", text="")
-        self.tree.heading("move", text="Moves")
-        self.tree.column("mark", width=36, stretch=False, anchor="center")
-        self.tree.column("move", width=280, stretch=True)
-        self.tree.pack(fill="both", expand=True)
-        self.tree.bind("<<TreeviewSelect>>", self._tree_select)
-        self.status = ttk.Label(right, text="Add a UCI engine, then open a PGN.", foreground=DIM)
-        self.status.pack(anchor="w", pady=(8, 0))
+        right = QWidget()
+        right.setFixedWidth(360)
+        side = QVBoxLayout(right)
+        side.setContentsMargins(0, 0, 0, 0)
+        side.setSpacing(6)
+        self.title_label = QLabel("No game")
+        title_font = self.title_label.font()
+        title_font.setPointSize(16)
+        title_font.setBold(True)
+        self.title_label.setFont(title_font)
+        side.addWidget(self.title_label)
+        self.players = QLabel("")
+        self.players.setStyleSheet(f"color: {DIM}; background: transparent;")
+        side.addWidget(self.players)
+        self.white_acc = QLabel("White")
+        self.black_acc = QLabel("Black")
+        side.addWidget(self.white_acc)
+        side.addWidget(self.black_acc)
+        self.comment = QTextEdit()
+        self.comment.setReadOnly(True)
+        self.comment.setFixedHeight(118)
+        side.addWidget(self.comment)
+        self.graph = GraphView(self)
+        side.addWidget(self.graph)
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(["", "Moves"])
+        self.tree.setColumnWidth(0, 40)
+        self.tree.setRootIsDecorated(False)
+        self.tree.currentItemChanged.connect(self._tree_select)
+        side.addWidget(self.tree, 1)
+        self.status = QLabel("Add a UCI engine, then open a PGN.")
+        self.status.setWordWrap(True)
+        self.status.setStyleSheet(f"color: {DIM}; background: transparent;")
+        side.addWidget(self.status)
+        body.addWidget(right)
+        root.addLayout(body, 1)
+        self._refresh_engines()
+
+    def eventFilter(self, obj, event) -> bool:
+        if event.type() != QEvent.Type.KeyPress or not self.isActiveWindow():
+            return super().eventFilter(obj, event)
+        if isinstance(obj, (QLineEdit, QComboBox, QTextEdit)):
+            return super().eventFilter(obj, event)
+        key = event.key()
+        if key == Qt.Key.Key_Left:
+            self.go(self.cursor - 1)
+            return True
+        if key == Qt.Key.Key_Right:
+            self.go(self.cursor + 1)
+            return True
+        if key == Qt.Key.Key_Home:
+            self.go(-1)
+            return True
+        if key == Qt.Key.Key_End:
+            self.go(len(self.game.moves) - 1 if self.game else -1)
+            return True
+        if key == Qt.Key.Key_F:
+            self.toggle_flip()
+            return True
+        return super().eventFilter(obj, event)
 
     def _engine_names(self) -> list[str]:
         return [item["name"] for item in self.config_data["engines"]]
 
     def _refresh_engines(self) -> None:
-        names = self._engine_names()
-        self.engine_box["values"] = names
+        self.engine_box.blockSignals(True)
+        self.engine_box.clear()
+        self.engine_box.addItems(self._engine_names())
         selected = self.config_data.get("selected", "")
-        for item in self.config_data["engines"]:
+        picked = 0
+        for index, item in enumerate(self.config_data["engines"]):
             if item["path"] == selected:
-                self.engine_box.set(item["name"])
-                return
-        if names:
-            self.engine_box.current(0)
-            self.config_data["selected"] = self.config_data["engines"][0]["path"]
+                picked = index
+                break
+        if self.engine_box.count():
+            self.engine_box.setCurrentIndex(picked)
+            self.config_data["selected"] = self.config_data["engines"][picked]["path"]
+        self.engine_box.blockSignals(False)
 
     def _current_engine(self) -> dict | None:
-        name = self.engine_box.get()
-        for item in self.config_data["engines"]:
-            if item["name"] == name:
-                return item
+        index = self.engine_box.currentIndex()
+        engines = self.config_data["engines"]
+        if 0 <= index < len(engines):
+            return engines[index]
         return None
 
-    def _select_engine(self, _event=None) -> None:
+    def _select_engine(self, _index: int = -1) -> None:
         item = self._current_engine()
         if item:
             self.config_data["selected"] = item["path"]
             save_config(self.config_data)
 
-    def _save_depth(self, _event=None) -> None:
-        self.config_data["depth"] = int(self.depth_box.get())
+    def _save_depth(self, text: str) -> None:
+        if not text:
+            return
+        self.config_data["depth"] = int(text)
         save_config(self.config_data)
 
+    def _toggle_best(self, checked: bool) -> None:
+        self.show_best = checked
+        self.board.update()
+
     def add_engine(self) -> None:
-        path = filedialog.askopenfilename(title="Choose a UCI engine")
+        path, _selected = QFileDialog.getOpenFileName(self, "Choose a UCI engine")
         if not path:
             return
         if not os.access(path, os.X_OK):
-            messagebox.showerror("Ply", "That file is not executable.")
+            QMessageBox.critical(self, "Ply", "That file is not executable.")
             return
-        self.status.configure(text="Asking the engine who it is…")
-        self.update_idletasks()
+        self.status.setText("Asking the engine who it is…")
+        QApplication.processEvents()
         try:
             engine = UciEngine(path)
             try:
@@ -261,8 +434,8 @@ class App(tk.Tk):
             finally:
                 engine.close()
         except EngineError as exc:
-            messagebox.showerror("Ply", str(exc))
-            self.status.configure(text="That program did not answer as a UCI engine.")
+            QMessageBox.critical(self, "Ply", str(exc))
+            self.status.setText("That program did not answer as a UCI engine.")
             return
         name = identity.name or Path(path).name
         existing = [item["name"] for item in self.config_data["engines"]]
@@ -272,7 +445,7 @@ class App(tk.Tk):
         self.config_data["selected"] = path
         save_config(self.config_data)
         self._refresh_engines()
-        self.status.configure(text=f"Added {identity.name}" + (f" · {identity.author}" if identity.author else ""))
+        self.status.setText(f"Added {identity.name}" + (f" · {identity.author}" if identity.author else ""))
 
     def remove_engine(self) -> None:
         item = self._current_engine()
@@ -286,10 +459,10 @@ class App(tk.Tk):
     def edit_options(self) -> None:
         item = self._current_engine()
         if not item:
-            messagebox.showinfo("Ply", "Add a UCI engine first.")
+            QMessageBox.information(self, "Ply", "Add a UCI engine first.")
             return
-        self.status.configure(text="Reading UCI options…")
-        self.update_idletasks()
+        self.status.setText("Reading UCI options…")
+        QApplication.processEvents()
         try:
             engine = UciEngine(item["path"])
             try:
@@ -297,49 +470,63 @@ class App(tk.Tk):
             finally:
                 engine.close()
         except EngineError as exc:
-            messagebox.showerror("Ply", str(exc))
+            QMessageBox.critical(self, "Ply", str(exc))
             return
         options = [opt for opt in identity.options if opt.name in PRIMARY_OPTIONS]
         if not options:
             options = identity.options[:12]
-        dialog = tk.Toplevel(self)
-        dialog.title(identity.name or item["name"])
-        dialog.configure(bg=INK)
-        dialog.transient(self)
-        vars_: dict[str, tk.Variable] = {}
+        dialog = QDialog(self)
+        dialog.setWindowTitle(identity.name or item["name"])
+        layout = QVBoxLayout(dialog)
         saved = item.get("options") or {}
+        fields: list[tuple[str, QWidget, str]] = []
         for opt in options:
-            row = ttk.Frame(dialog)
-            row.pack(fill="x", padx=12, pady=4)
-            ttk.Label(row, text=opt.name, width=22).pack(side="left")
-            current = saved.get(opt.name, opt.default)
+            row = QHBoxLayout()
+            label = QLabel(opt.name)
+            label.setMinimumWidth(180)
+            row.addWidget(label)
+            current = str(saved.get(opt.name, opt.default))
             if opt.type == "check":
-                var = tk.BooleanVar(value=str(current).lower() == "true")
-                ttk.Checkbutton(row, variable=var).pack(side="left")
+                widget: QWidget = QCheckBox()
+                widget.setChecked(current.lower() == "true")
             elif opt.type == "combo" and opt.var:
-                var = tk.StringVar(value=str(current))
-                ttk.Combobox(row, textvariable=var, values=opt.var, state="readonly", width=18).pack(side="left")
+                widget = QComboBox()
+                widget.addItems(opt.var)
+                if current in opt.var:
+                    widget.setCurrentText(current)
             else:
-                var = tk.StringVar(value=str(current))
-                ttk.Entry(row, textvariable=var, width=18).pack(side="left")
-            vars_[opt.name] = var
+                widget = QLineEdit(current)
+                widget.setMinimumWidth(160)
+            row.addWidget(widget, 1)
+            layout.addLayout(row)
+            fields.append((opt.name, widget, opt.type))
 
         def save() -> None:
             out = {}
-            for opt in options:
-                var = vars_[opt.name]
-                out[opt.name] = "true" if isinstance(var, tk.BooleanVar) and var.get() else "false" if isinstance(var, tk.BooleanVar) else str(var.get())
+            for name, widget, kind in fields:
+                if kind == "check" and isinstance(widget, QCheckBox):
+                    out[name] = "true" if widget.isChecked() else "false"
+                elif isinstance(widget, QComboBox):
+                    out[name] = widget.currentText()
+                elif isinstance(widget, QLineEdit):
+                    out[name] = widget.text()
             item["options"] = out
             save_config(self.config_data)
-            dialog.destroy()
+            dialog.accept()
 
-        ttk.Button(dialog, text="Save", style="Brass.TButton", command=save).pack(pady=12)
-        self.status.configure(text=identity.name)
+        save_btn = QPushButton("Save")
+        save_btn.setObjectName("brass")
+        save_btn.clicked.connect(save)
+        layout.addWidget(save_btn)
+        self.status.setText(identity.name)
+        dialog.exec()
 
     def open_pgn(self) -> None:
-        path = filedialog.askopenfilename(
-            title="Open a PGN",
-            filetypes=[("PGN files", "*.pgn"), ("Text", "*.txt"), ("All files", "*")],
+        path, _selected = QFileDialog.getOpenFileName(
+            self,
+            "Open a PGN",
+            "",
+            "PGN files (*.pgn);;Text (*.txt);;All files (*)",
         )
         if not path:
             return
@@ -347,11 +534,14 @@ class App(tk.Tk):
             text = Path(path).read_text(errors="replace")
             games = load_pgn(text)
         except OSError as exc:
-            messagebox.showerror("Ply", str(exc))
+            QMessageBox.critical(self, "Ply", str(exc))
             return
         if not games:
-            messagebox.showerror("Ply", "No games in that file.")
+            QMessageBox.critical(self, "Ply", "No games in that file.")
             return
+        self._load_games(games, Path(path).name)
+
+    def _load_games(self, games: list[GameData], label: str) -> None:
         self.games = games
         self.game_index = 0
         if len(games) > 1:
@@ -364,54 +554,61 @@ class App(tk.Tk):
         self._fill_moves()
         self.draw()
         self._paint_scores()
-        self.status.configure(text=Path(path).name)
+        self.status.setText(label)
 
     def _pick_game(self, games: list[GameData]) -> int | None:
-        dialog = tk.Toplevel(self)
-        dialog.title("Games in this file")
-        dialog.configure(bg=INK)
-        dialog.transient(self)
-        chosen = tk.IntVar(value=0)
-        box = tk.Listbox(dialog, bg=INK2, fg=IVORY, selectbackground=BRASS, selectforeground=INK, height=min(12, len(games)), width=52)
-        box.pack(padx=12, pady=12)
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Games in this file")
+        layout = QVBoxLayout(dialog)
+        box = QListWidget()
         for index, game in enumerate(games):
             white = game.headers.get("White") or "White"
             black = game.headers.get("Black") or "Black"
-            box.insert("end", f"{index + 1}. {white} – {black}  {game.result}")
-        box.selection_set(0)
-
-        def ok() -> None:
-            sel = box.curselection()
-            chosen.set(sel[0] if sel else 0)
-            dialog.destroy()
-
-        ttk.Button(dialog, text="Open", style="Brass.TButton", command=ok).pack(pady=(0, 12))
-        dialog.grab_set()
-        self.wait_window(dialog)
-        return chosen.get()
+            box.addItem(f"{index + 1}. {white} – {black}  {game.result}")
+        box.setCurrentRow(0)
+        box.itemDoubleClicked.connect(lambda _item: dialog.accept())
+        layout.addWidget(box)
+        open_btn = QPushButton("Open")
+        open_btn.setObjectName("brass")
+        open_btn.clicked.connect(dialog.accept)
+        layout.addWidget(open_btn)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return None
+        row = box.currentRow()
+        return row if row >= 0 else 0
 
     def _fill_moves(self) -> None:
-        self.tree.delete(*self.tree.get_children())
+        self._filling = True
+        self.tree.clear()
         game = self.game
         if not game:
+            self._filling = False
             return
         white = game.headers.get("White") or "White"
         black = game.headers.get("Black") or "Black"
         event = game.headers.get("Event") or "Game"
-        self.title_label.configure(text=event)
-        self.players.configure(text=f"{white}  {game.result}  {black}")
+        self.title_label.setText(event)
+        self.players.setText(f"{white}  {game.result}  {black}")
         for index, move in enumerate(game.moves):
             number = index // 2 + 1
             prefix = f"{number}. " if move.color == "w" else f"{number}... "
             mark = ""
             if self.reviews and index < len(self.reviews):
                 mark = MARKS[self.reviews[index].klass]
-            self.tree.insert("", "end", iid=str(index), values=(mark, prefix + move.san))
+            item = QTreeWidgetItem([mark, prefix + move.san])
+            item.setData(0, Qt.ItemDataRole.UserRole, index)
+            item.setTextAlignment(0, Qt.AlignmentFlag.AlignCenter)
+            self.tree.addTopLevelItem(item)
+        if self.cursor >= 0:
+            current = self.tree.topLevelItem(self.cursor)
+            if current is not None:
+                self.tree.setCurrentItem(current)
+        self._filling = False
 
-    def _tree_select(self, _event=None) -> None:
-        sel = self.tree.selection()
-        if sel:
-            self.go(int(sel[0]), from_tree=True)
+    def _tree_select(self, current: QTreeWidgetItem | None, _previous: QTreeWidgetItem | None) -> None:
+        if self._filling or current is None:
+            return
+        self.go(int(current.data(0, Qt.ItemDataRole.UserRole)), from_tree=True)
 
     def go(self, index: int, from_tree: bool = False) -> None:
         game = self.game
@@ -419,17 +616,22 @@ class App(tk.Tk):
             return
         self.cursor = max(-1, min(len(game.moves) - 1, index))
         if not from_tree:
-            if self.cursor >= 0 and self.tree.exists(str(self.cursor)):
-                self.tree.selection_set(str(self.cursor))
-                self.tree.see(str(self.cursor))
+            self._filling = True
+            if self.cursor >= 0:
+                item = self.tree.topLevelItem(self.cursor)
+                if item is not None:
+                    self.tree.setCurrentItem(item)
+                    self.tree.scrollToItem(item)
             else:
-                self.tree.selection_remove(self.tree.selection())
+                self.tree.clearSelection()
+                self.tree.setCurrentItem(None)
+            self._filling = False
         self.draw()
         self._show_comment()
 
     def toggle_flip(self) -> None:
         self.flip = not self.flip
-        self.draw()
+        self.board.update()
 
     def _fen(self) -> str:
         game = self.game
@@ -440,23 +642,27 @@ class App(tk.Tk):
         return game.moves[self.cursor].after
 
     def draw(self) -> None:
-        canvas = self.board
-        canvas.delete("all")
-        width = max(canvas.winfo_width(), 64)
-        height = max(canvas.winfo_height(), 64)
-        size = min(width, height)
-        origin_x = (width - size) / 2
-        origin_y = (height - size) / 2
-        square = size / 8
+        self.board.update()
+        self.eval_bar.update()
+        self.graph.update()
+
+    def paint_board(self, painter: QPainter) -> None:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        width = max(self.board.width(), 64)
+        height = max(self.board.height(), 64)
+        painter.fillRect(0, 0, width, height, QColor(INK))
+        square = max(8, min(width, height) // 8)
+        size = square * 8
+        origin_x = (width - size) // 2
+        origin_y = (height - size) // 2
         board = chess.Board(self._fen())
         last = None
         if self.game and self.cursor >= 0:
             move = self.game.moves[self.cursor]
             last = {chess.parse_square(move.from_sq), chess.parse_square(move.to_sq)}
-        king = None
-        if board.is_check():
-            king = board.king(board.turn)
-        font_size = max(12, int(square * 0.62))
+        king = board.king(board.turn) if board.is_check() else None
+        piece_font = QFont("DejaVu Sans", max(12, int(square * 0.55)))
+        coord_font = QFont("DejaVu Sans", 9)
         for rank in range(8):
             for file in range(8):
                 display_rank = rank if self.flip else 7 - rank
@@ -464,34 +670,34 @@ class App(tk.Tk):
                 sq = chess.square(display_file, display_rank)
                 x0 = origin_x + file * square
                 y0 = origin_y + rank * square
-                x1 = x0 + square
-                y1 = y0 + square
                 light = (display_file + display_rank) % 2 == 1
                 color = LIGHT if light else DARK
                 if last and sq in last:
                     color = LAST
                 if king == sq:
                     color = BLUNDER
-                canvas.create_rectangle(x0, y0, x1, y1, fill=color, width=0)
+                painter.fillRect(x0, y0, square, square, QColor(color))
                 piece = board.piece_at(sq)
                 if piece:
-                    canvas.create_text(
-                        (x0 + x1) / 2,
-                        (y0 + y1) / 2,
-                        text=GLYPH[piece.symbol()],
-                        font=("DejaVu Sans", font_size),
-                        fill=INK if piece.color == chess.BLACK else "#fffaf3",
-                    )
+                    glyph = GLYPH[piece.symbol()]
+                    rect = QRectF(x0, y0, square, square)
+                    painter.setFont(piece_font)
+                    outline = "#fffaf3" if piece.color == chess.BLACK else INK
+                    painter.setPen(QColor(outline))
+                    for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                        painter.drawText(rect.translated(dx, dy), Qt.AlignmentFlag.AlignCenter, glyph)
+                    painter.setPen(QColor(INK if piece.color == chess.BLACK else "#fffaf3"))
+                    painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, glyph)
+                painter.setFont(coord_font)
+                painter.setPen(QColor(DARK if light else LIGHT))
                 if file == 0:
-                    canvas.create_text(x0 + 8, y0 + 10, text=str(display_rank + 1), fill=DARK if light else LIGHT, font=("DejaVu Sans", 9))
+                    painter.drawText(QRectF(x0 + 3, y0 + 1, square / 2, 14), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop, str(display_rank + 1))
                 if rank == 7:
-                    canvas.create_text(x1 - 8, y1 - 10, text=chess.FILE_NAMES[display_file], fill=DARK if light else LIGHT, font=("DejaVu Sans", 9))
-        self._draw_arrow(origin_x, origin_y, square)
-        self._draw_eval(board)
-        self._draw_graph()
+                    painter.drawText(QRectF(x0, y0 + square - 16, square - 4, 14), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom, chess.FILE_NAMES[display_file])
+        self._paint_arrow(painter, origin_x, origin_y, square)
 
-    def _draw_arrow(self, origin_x: float, origin_y: float, square: float) -> None:
-        if not self.show_best.get() or not self.reviews or self.cursor < 0 or self.cursor >= len(self.reviews):
+    def _paint_arrow(self, painter: QPainter, origin_x: float, origin_y: float, square: float) -> None:
+        if not self.show_best or not self.reviews or self.cursor < 0 or self.cursor >= len(self.reviews):
             return
         review = self.reviews[self.cursor]
         if not review.best_uci or len(review.best_uci) < 4:
@@ -510,14 +716,30 @@ class App(tk.Tk):
 
         x0, y0 = center(review.best_uci[:2])
         x1, y1 = center(review.best_uci[2:4])
-        self.board.create_line(x0, y0, x1, y1, fill="#3ecf8e", width=4, arrow="last", arrowshape=(14, 16, 6))
+        angle = math.atan2(y1 - y0, x1 - x0)
+        tip_x = x1 - math.cos(angle) * square * 0.18
+        tip_y = y1 - math.sin(angle) * square * 0.18
+        painter.setPen(QPen(QColor(ARROW), 4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.drawLine(QPointF(x0, y0), QPointF(tip_x, tip_y))
+        length = max(12.0, square * 0.22)
+        wing = 0.45
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(ARROW))
+        painter.drawPolygon(
+            QPolygonF(
+                [
+                    QPointF(tip_x + math.cos(angle) * 6, tip_y + math.sin(angle) * 6),
+                    QPointF(tip_x - length * math.cos(angle - wing), tip_y - length * math.sin(angle - wing)),
+                    QPointF(tip_x - length * math.cos(angle + wing), tip_y - length * math.sin(angle + wing)),
+                ]
+            )
+        )
 
-    def _draw_eval(self, board: chess.Board) -> None:
-        canvas = self.eval_bar
-        canvas.delete("all")
-        height = max(canvas.winfo_height(), 8)
-        width = 22
+    def paint_eval(self, painter: QPainter) -> None:
+        height = max(self.eval_bar.height(), 8)
+        width = self.eval_bar.width()
         white_share = 0.5
+        cp = 0.0
         if self.reviews:
             cp = self.reviews[0].eval_before if self.cursor < 0 else self.reviews[min(self.cursor, len(self.reviews) - 1)].eval_after
             if cp >= 9000:
@@ -526,61 +748,64 @@ class App(tk.Tk):
                 white_share = 0
             else:
                 clipped = max(-1000, min(1000, cp))
-                white_share = 1 / (1 + pow(2.718281828, -0.00368208 * clipped))
+                white_share = 1 / (1 + math.exp(-0.00368208 * clipped))
         white_h = height * white_share
-        canvas.create_rectangle(0, 0, width, height, fill="#1a120e", width=0)
-        canvas.create_rectangle(0, height - white_h, width, height, fill="#f4efe6", width=0)
-        label = "0.0"
-        if self.reviews:
-            cp = self.reviews[0].eval_before if self.cursor < 0 else self.reviews[min(self.cursor, len(self.reviews) - 1)].eval_after
-            label = format_eval(cp)
-        self.status.configure(text=self.status.cget("text"))
-        canvas.create_text(width / 2, 14 if white_share < 0.5 else height - 14, text=label.replace("+", "").replace("-", "")[:4], fill=INK if white_share >= 0.5 else IVORY, font=("DejaVu Sans", 8))
-        del board
+        painter.fillRect(0, 0, width, height, QColor("#1a120e"))
+        painter.fillRect(0, int(height - white_h), width, int(white_h) + 1, QColor("#f4efe6"))
+        label = format_eval(cp) if self.reviews else "0.0"
+        painter.setPen(QColor(INK if white_share >= 0.5 else IVORY))
+        painter.setFont(QFont("DejaVu Sans", 8))
+        y = 2 if white_share < 0.5 else height - 16
+        painter.drawText(QRectF(0, y, width, 14), Qt.AlignmentFlag.AlignCenter, label.replace("+", "").replace("-", "")[:4])
 
-    def _draw_graph(self) -> None:
-        canvas = self.graph
-        canvas.delete("all")
-        width = max(canvas.winfo_width(), 10)
-        height = max(canvas.winfo_height(), 10)
-        canvas.create_line(0, height / 2, width, height / 2, fill=LINE)
+    def paint_graph(self, painter: QPainter) -> None:
+        width = max(self.graph.width(), 10)
+        height = max(self.graph.height(), 10)
+        painter.fillRect(0, 0, width, height, QColor(INK2))
+        painter.setPen(QColor(LINE))
+        painter.drawLine(0, height // 2, width, height // 2)
         if not self.reviews:
             return
         points = [self.reviews[0].eval_before] + [review.eval_after for review in self.reviews]
         step = width / max(1, len(points) - 1)
 
-        def y_of(cp: float) -> float:
-            pawns = 6 if cp >= 9000 else -6 if cp <= -9000 else max(-6, min(6, cp / 100))
+        def y_of(value: float) -> float:
+            pawns = 6 if value >= 9000 else -6 if value <= -9000 else max(-6, min(6, value / 100))
             return height / 2 - (pawns / 6) * (height / 2 - 6)
 
-        coords: list[float] = []
-        for index, cp in enumerate(points):
-            coords.extend((index * step, y_of(cp)))
-        if len(coords) >= 4:
-            canvas.create_line(*coords, fill=BRASS, width=2)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(QPen(QColor(BRASS), 2))
+        for index in range(1, len(points)):
+            painter.drawLine(QPointF((index - 1) * step, y_of(points[index - 1])), QPointF(index * step, y_of(points[index])))
         if self.cursor >= 0:
-            canvas.create_oval(self.cursor * step - 3, y_of(points[self.cursor + 1]) - 3, self.cursor * step + 3, y_of(points[self.cursor + 1]) + 3, fill=IVORY, width=0)
+            x = self.cursor * step
+            y = y_of(points[self.cursor + 1])
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(IVORY))
+            painter.drawEllipse(QPointF(x, y), 3.5, 3.5)
 
-    def _graph_click(self, event) -> None:
+    def graph_click(self, x: float) -> None:
         if not self.reviews:
             return
-        width = max(self.graph.winfo_width(), 1)
-        index = round(event.x / width * max(1, len(self.reviews)))
+        width = max(self.graph.width(), 1)
+        index = round(x / width * max(1, len(self.reviews)))
         self.go(index - 1)
 
     def _show_comment(self) -> None:
-        self.comment.configure(state="normal")
-        self.comment.delete("1.0", "end")
         if self.reviews and 0 <= self.cursor < len(self.reviews):
             review = self.reviews[self.cursor]
-            self.comment.insert("1.0", f"{LABELS[review.klass]}\n{review.comment}")
-        self.comment.configure(state="disabled")
+            self.comment.setPlainText(f"{LABELS[review.klass]}\n{review.comment}")
+        else:
+            self.comment.clear()
 
     def _paint_scores(self) -> None:
         game = self.game
         if not game or not self.reviews:
-            self.white_acc.configure(text="White")
-            self.black_acc.configure(text="Black")
+            self.white_acc.setText("White")
+            self.black_acc.setText("Black")
+            self._fill_moves()
+            self._show_comment()
+            self.draw()
             return
         white = side_accuracy(game.moves, self.reviews, "w")
         black = side_accuracy(game.moves, self.reviews, "b")
@@ -591,8 +816,8 @@ class App(tk.Tk):
             estimate = f"  ·  about {rating_estimate(value)}" if count >= 8 else ""
             return f"{name}  {value:.1f}{estimate}"
 
-        self.white_acc.configure(text=line("White", white, sum(1 for move in game.moves if move.color == "w")))
-        self.black_acc.configure(text=line("Black", black, sum(1 for move in game.moves if move.color == "b")))
+        self.white_acc.setText(line("White", white, sum(1 for move in game.moves if move.color == "w")))
+        self.black_acc.setText(line("Black", black, sum(1 for move in game.moves if move.color == "b")))
         self._fill_moves()
         self._show_comment()
         self.draw()
@@ -600,7 +825,7 @@ class App(tk.Tk):
     def toggle_review(self) -> None:
         if self.worker and self.worker.is_alive():
             self.stop_flag.set()
-            self.review_btn.configure(text="Stopping…")
+            self.review_btn.setText("Stopping…")
             return
         self.start_review()
 
@@ -608,16 +833,16 @@ class App(tk.Tk):
         game = self.game
         item = self._current_engine()
         if not game or not game.moves:
-            messagebox.showinfo("Ply", "Open a PGN first.")
+            QMessageBox.information(self, "Ply", "Open a PGN first.")
             return
         if not item:
-            messagebox.showinfo("Ply", "Add a UCI engine first. Any engine that speaks UCI will do.")
+            QMessageBox.information(self, "Ply", "Add a UCI engine first. Any engine that speaks UCI will do.")
             return
-        depth = int(self.depth_box.get())
+        depth = int(self.depth_box.currentText())
         self.stop_flag = threading.Event()
         self.reviews = []
-        self.review_btn.configure(text="Stop")
-        self.status.configure(text="Starting the engine…")
+        self.review_btn.setText("Stop")
+        self.status.setText("Starting the engine…")
 
         def work() -> None:
             engine = None
@@ -625,14 +850,16 @@ class App(tk.Tk):
                 engine = UciEngine(item["path"])
                 engine.handshake()
                 engine.configure(item.get("options") or {})
+
                 def progress(reviews, done, total):
-                    self.after(0, lambda r=list(reviews), d=done, t=total: self._on_progress(r, d, t))
+                    self.progress_sig.emit(list(reviews), done, total)
+
                 review_game(game, engine, depth, progress, self.stop_flag)
-                self.after(0, lambda: self._on_done(False))
+                self.done_sig.emit(False)
             except Stopped:
-                self.after(0, lambda: self._on_done(True))
+                self.done_sig.emit(True)
             except Exception as exc:
-                self.after(0, lambda: self._on_error(str(exc)))
+                self.error_sig.emit(str(exc))
             finally:
                 if engine:
                     engine.close()
@@ -640,38 +867,51 @@ class App(tk.Tk):
         self.worker = threading.Thread(target=work, daemon=True)
         self.worker.start()
 
-    def _on_progress(self, reviews: list[ReviewMove], done: int, total: int) -> None:
+    def _on_progress(self, reviews: list, done: int, total: int) -> None:
         self.reviews = reviews
-        self.status.configure(text=f"Grading {done} of {total}")
+        self.status.setText(f"Grading {done} of {total}")
         self._paint_scores()
 
     def _on_done(self, stopped: bool) -> None:
-        self.review_btn.configure(text="Review")
-        self.status.configure(text="Stopped." if stopped else "Review finished.")
+        self.review_btn.setText("Review")
+        self.status.setText("Stopped." if stopped else "Review finished.")
         self._paint_scores()
 
     def _on_error(self, message: str) -> None:
-        self.review_btn.configure(text="Review")
-        self.status.configure(text=message)
-        messagebox.showerror("Ply", message)
+        self.review_btn.setText("Review")
+        self.status.setText(message)
+        QMessageBox.critical(self, "Ply", message)
 
     def export_pgn(self) -> None:
         game = self.game
         if not game or not self.reviews:
-            messagebox.showinfo("Ply", "Review a game before exporting.")
+            QMessageBox.information(self, "Ply", "Review a game before exporting.")
             return
-        path = filedialog.asksaveasfilename(defaultextension=".pgn", filetypes=[("PGN", "*.pgn")])
+        path, _selected = QFileDialog.getSaveFileName(self, "Export PGN", "", "PGN (*.pgn)")
         if not path:
             return
+        if not path.endswith(".pgn"):
+            path += ".pgn"
         Path(path).write_text(annotate(game, self.reviews))
-        self.status.configure(text=f"Wrote {Path(path).name}")
+        self.status.setText(f"Wrote {Path(path).name}")
+
+    def closeEvent(self, event) -> None:
+        self.stop_flag.set()
+        event.accept()
 
 
 def main() -> None:
-    if not os.environ.get("DISPLAY"):
+    graphical = os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY") or os.environ.get("QT_QPA_PLATFORM")
+    if not graphical:
         print("Ply needs a graphical session.", file=sys.stderr)
         raise SystemExit(1)
-    App().mainloop()
+    app = QApplication(sys.argv)
+    app.setApplicationName("Ply")
+    app.setStyle("Fusion")
+    app.setStyleSheet(STYLESHEET)
+    window = App()
+    window.show()
+    raise SystemExit(app.exec())
 
 
 if __name__ == "__main__":

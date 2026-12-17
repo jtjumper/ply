@@ -2,7 +2,7 @@
 
 Desktop chess game review. Open a PGN, pick any UCI engine, and grade the moves.
 
-The window is Python and Tk. It does not use a browser.
+The window is Python and Qt (PySide6). It does not use a browser.
 
 ## Run the AppImage
 
@@ -25,7 +25,7 @@ Arrow keys step through the game. F flips the board.
 
 ## Source
 
-Python 3.10 or newer, Tk, and `python-chess`.
+Python 3.10 or newer, PySide6, and `python-chess`.
 
 ```sh
 pip install -r requirements.txt

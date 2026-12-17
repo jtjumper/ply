@@ -16,20 +16,24 @@ jobs:
       - name: Install build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y python3 python3-pip python3-tk python3-pil fuse libfuse2 file curl
+          sudo apt-get install -y python3 python3-pip python3-pil fuse libfuse2 file curl \
+            libegl1 libgl1 libxkbcommon0 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 \
+            libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 \
+            libxcb-xfixes0 libxcb-xinerama0 libfontconfig1 libfreetype6
           python3 -m pip install --upgrade pip
-          python3 -m pip install python-chess pyinstaller
+          python3 -m pip install python-chess 'PySide6-Essentials==6.8.2.1' pyinstaller
       - name: Build
         run: sh build-appimage.sh
       - name: Publish
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.1.0
-          name: Ply 0.1.0
+          tag_name: v0.2.0
+          name: Ply 0.2.0
           make_latest: true
           files: Ply-x86_64.AppImage
           body: |
             Linux AppImage for x86_64. On openSUSE, mark it executable and run it.
             If FUSE is missing: `./Ply-x86_64.AppImage --appimage-extract-and-run`
 
-            The build includes Stockfish 18 (GPLv3). Add any other UCI engine from the file picker.
+            The window is Qt (PySide6). The build includes Stockfish 18 (GPLv3).
+            Add any other UCI engine from the file picker.
