@@ -53,10 +53,12 @@ from ply_lib import (
     UciEngine,
     annotate,
     format_eval,
+    is_key_moment,
     load_pgn,
     rating_estimate,
     review_game,
     side_accuracy,
+    stage_accuracy,
 )
 
 INK = "#1c1712"
@@ -175,6 +177,9 @@ class BoardView(QWidget):
         self.app.paint_board(painter)
         painter.end()
 
+    def mousePressEvent(self, event) -> None:
+        self.app.board_press(event.position().x(), event.position().y())
+
 
 class EvalBar(QWidget):
     def __init__(self, app: "App") -> None:
@@ -207,6 +212,7 @@ class App(QMainWindow):
     progress_sig = Signal(object, int, int)
     done_sig = Signal(bool)
     error_sig = Signal(str)
+    retry_sig = Signal(str)
 
     def __init__(self) -> None:
         super().__init__()
@@ -224,6 +230,14 @@ class App(QMainWindow):
         self.cursor = -1
         self.reviews: list[ReviewMove] | None = None
         self.trap_note: str | None = None
+        self.sandbox_mode: str | None = None
+        self.sandbox_root = ""
+        self.sandbox_moves: list[str] = []
+        self.sandbox_line: list[str] = []
+        self.sandbox_ply = 0
+        self.sandbox_human = "w"
+        self.sandbox_wait = False
+        self.pick: int | None = None
         self.flip = False
         self.show_best = True
         self.stop_flag = threading.Event()
@@ -233,6 +247,7 @@ class App(QMainWindow):
         self.progress_sig.connect(self._on_progress, Qt.ConnectionType.QueuedConnection)
         self.done_sig.connect(self._on_done, Qt.ConnectionType.QueuedConnection)
         self.error_sig.connect(self._on_error, Qt.ConnectionType.QueuedConnection)
+        self.retry_sig.connect(self._on_retry, Qt.ConnectionType.QueuedConnection)
         app = QApplication.instance()
         if app is not None:
             app.installEventFilter(self)
@@ -303,10 +318,10 @@ class App(QMainWindow):
         controls = QHBoxLayout()
         controls.setSpacing(6)
         for text, slot in (
-            ("Start", lambda: self.go(-1)),
-            ("Back", lambda: self.go(self.cursor - 1)),
-            ("Forward", lambda: self.go(self.cursor + 1)),
-            ("End", lambda: self.go(len(self.game.moves) - 1 if self.game else -1)),
+            ("Start", self.to_start),
+            ("Back", lambda: self.step(-1)),
+            ("Forward", lambda: self.step(1)),
+            ("End", self.to_end),
             ("Flip", self.toggle_flip),
         ):
             button = QPushButton(text)
@@ -322,7 +337,7 @@ class App(QMainWindow):
         body.addWidget(left, 1)
 
         right = QWidget()
-        right.setFixedWidth(360)
+        right.setFixedWidth(390)
         side = QVBoxLayout(right)
         side.setContentsMargins(0, 0, 0, 0)
         side.setSpacing(6)
@@ -337,11 +352,25 @@ class App(QMainWindow):
         side.addWidget(self.players)
         self.white_acc = QLabel("White")
         self.black_acc = QLabel("Black")
+        self.white_acc.setWordWrap(True)
+        self.black_acc.setWordWrap(True)
         side.addWidget(self.white_acc)
         side.addWidget(self.black_acc)
+        actions = QHBoxLayout()
+        actions.setSpacing(6)
+        for text, slot in (
+            ("Line", self.show_line),
+            ("Retry", self.start_retry),
+            ("Moment", self.next_moment),
+            ("Game", self.leave_sandbox),
+        ):
+            button = QPushButton(text)
+            button.clicked.connect(slot)
+            actions.addWidget(button)
+        side.addLayout(actions)
         self.comment = QTextEdit()
         self.comment.setReadOnly(True)
-        self.comment.setFixedHeight(200)
+        self.comment.setFixedHeight(230)
         side.addWidget(self.comment)
         self.graph = GraphView(self)
         side.addWidget(self.graph)
@@ -366,16 +395,16 @@ class App(QMainWindow):
             return super().eventFilter(obj, event)
         key = event.key()
         if key == Qt.Key.Key_Left:
-            self.go(self.cursor - 1)
+            self.step(-1)
             return True
         if key == Qt.Key.Key_Right:
-            self.go(self.cursor + 1)
+            self.step(1)
             return True
         if key == Qt.Key.Key_Home:
-            self.go(-1)
+            self.to_start()
             return True
         if key == Qt.Key.Key_End:
-            self.go(len(self.game.moves) - 1 if self.game else -1)
+            self.to_end()
             return True
         if key == Qt.Key.Key_F:
             self.toggle_flip()
@@ -545,6 +574,8 @@ class App(QMainWindow):
             QMessageBox.critical(self, "Ply", "No games in that file.")
             return
         self.trap_note = None
+        self.sandbox_mode = None
+        self.pick = None
         self._load_games(games, Path(path).name)
 
     def open_traps(self) -> None:
@@ -614,6 +645,8 @@ class App(QMainWindow):
                 return
             self.game_index = picked
         self.reviews = None
+        self.sandbox_mode = None
+        self.pick = None
         self.cursor = -1
         self._fill_moves()
         self.draw()
@@ -698,12 +731,24 @@ class App(QMainWindow):
         self.board.update()
 
     def _fen(self) -> str:
+        if self.sandbox_mode:
+            board = chess.Board(self.sandbox_root)
+            for uci in self._shown_tries():
+                board.push_uci(uci)
+            return board.fen()
         game = self.game
         if not game:
             return chess.STARTING_FEN
         if self.cursor < 0:
             return game.start_fen
         return game.moves[self.cursor].after
+
+    def _shown_tries(self) -> list[str]:
+        if self.sandbox_mode == "line":
+            return self.sandbox_line[: self.sandbox_ply]
+        if self.sandbox_mode == "retry":
+            return list(self.sandbox_moves)
+        return []
 
     def draw(self) -> None:
         self.board.update()
@@ -721,10 +766,19 @@ class App(QMainWindow):
         origin_x = (width - size) // 2
         origin_y = (height - size) // 2
         board = chess.Board(self._fen())
+        shown = self._shown_tries()
         last = None
-        if self.game and self.cursor >= 0:
+        if shown:
+            played = chess.Move.from_uci(shown[-1])
+            last = {played.from_square, played.to_square}
+        elif self.game and self.cursor >= 0 and not self.sandbox_mode:
             move = self.game.moves[self.cursor]
             last = {chess.parse_square(move.from_sq), chess.parse_square(move.to_sq)}
+        targets: set[int] = set()
+        if self.sandbox_mode == "retry" and self.pick is not None:
+            for legal in board.legal_moves:
+                if legal.from_square == self.pick:
+                    targets.add(legal.to_square)
         king = board.king(board.turn) if board.is_check() else None
         coord_font = QFont("DejaVu Sans", 9)
         for rank in range(8):
@@ -741,6 +795,10 @@ class App(QMainWindow):
                 if king == sq:
                     color = BLUNDER
                 painter.fillRect(x0, y0, square, square, QColor(color))
+                if self.pick is not None and sq == self.pick:
+                    painter.fillRect(x0, y0, square, square, QColor("#e0a24b"))
+                elif sq in targets:
+                    painter.fillRect(x0, y0, square, square, QColor("#7dcea0"))
                 piece = board.piece_at(sq)
                 if piece:
                     inset = square * 0.06
@@ -756,6 +814,8 @@ class App(QMainWindow):
         self._paint_arrow(painter, origin_x, origin_y, square)
 
     def _paint_arrow(self, painter: QPainter, origin_x: float, origin_y: float, square: float) -> None:
+        if self.sandbox_mode:
+            return
         if not self.show_best or not self.reviews or self.cursor < 0 or self.cursor >= len(self.reviews):
             return
         review = self.reviews[self.cursor]
@@ -843,6 +903,246 @@ class App(QMainWindow):
             painter.setBrush(QColor(IVORY))
             painter.drawEllipse(QPointF(x, y), 3.5, 3.5)
 
+    def step(self, delta: int) -> None:
+        if self.sandbox_mode == "line":
+            self.sandbox_ply = max(0, min(len(self.sandbox_line), self.sandbox_ply + delta))
+            self._sandbox_refresh("Line")
+            return
+        if self.sandbox_mode == "retry":
+            if delta < 0:
+                self._undo_try()
+            return
+        self.go(self.cursor + delta)
+
+    def to_start(self) -> None:
+        if self.sandbox_mode == "line":
+            self.sandbox_ply = 0
+            self._sandbox_refresh("Line")
+            return
+        if self.sandbox_mode == "retry":
+            self.sandbox_moves.clear()
+            self.pick = None
+            self.sandbox_wait = False
+            self._sandbox_refresh("Retry")
+            return
+        self.go(-1)
+
+    def to_end(self) -> None:
+        if self.sandbox_mode == "line":
+            self.sandbox_ply = len(self.sandbox_line)
+            self._sandbox_refresh("Line")
+            return
+        if self.sandbox_mode:
+            return
+        self.go(len(self.game.moves) - 1 if self.game else -1)
+
+    def _decision(self):
+        game = self.game
+        if not game or not self.reviews or self.cursor < 0 or self.cursor >= len(self.reviews):
+            return None
+        return game.moves[self.cursor], self.reviews[self.cursor]
+
+    def show_line(self) -> None:
+        found = self._decision()
+        if found is None:
+            QMessageBox.information(self, "Ply", "Review the game, then pick a move.")
+            return
+        move, review = found
+        if not review.pv_uci:
+            QMessageBox.information(self, "Ply", "This move has no stored continuation.")
+            return
+        self.sandbox_mode = "line"
+        self.sandbox_root = move.before
+        self.sandbox_line = list(review.pv_uci[:8])
+        self.sandbox_ply = 1
+        self.pick = None
+        self.sandbox_wait = False
+        self._sandbox_refresh("Line")
+
+    def start_retry(self) -> None:
+        found = self._decision()
+        if found is None:
+            QMessageBox.information(self, "Ply", "Review the game, then pick the position you want to replay.")
+            return
+        if not self._current_engine():
+            QMessageBox.information(self, "Ply", "Add a UCI engine first.")
+            return
+        if self.worker and self.worker.is_alive():
+            QMessageBox.information(self, "Ply", "Wait until the review finishes.")
+            return
+        move, _review = found
+        self.sandbox_mode = "retry"
+        self.sandbox_root = move.before
+        self.sandbox_moves = []
+        self.sandbox_human = move.color
+        self.pick = None
+        self.sandbox_wait = False
+        who = "White" if move.color == "w" else "Black"
+        self._sandbox_refresh(f"Retry {move.san}. Play a move for {who}.")
+
+    def leave_sandbox(self) -> None:
+        if not self.sandbox_mode:
+            return
+        self.sandbox_mode = None
+        self.pick = None
+        self.sandbox_wait = False
+        self.draw()
+        self._show_comment()
+        self.status.setText("Back in the game.")
+
+    def next_moment(self) -> None:
+        if not self.reviews:
+            QMessageBox.information(self, "Ply", "Review the game first.")
+            return
+        self.leave_sandbox()
+        count = len(self.reviews)
+        for offset in range(count):
+            index = (self.cursor + 1 + offset) % count
+            if is_key_moment(self.reviews[index]):
+                self.go(index)
+                self.status.setText("Key moment.")
+                return
+        self.status.setText("No key moment in this game.")
+
+    def _undo_try(self) -> None:
+        if not self.sandbox_moves or self.sandbox_wait:
+            return
+        self.sandbox_moves.pop()
+        board = chess.Board(self.sandbox_root)
+        for uci in self.sandbox_moves:
+            board.push_uci(uci)
+        side = "w" if board.turn == chess.WHITE else "b"
+        if self.sandbox_moves and side != self.sandbox_human:
+            self.sandbox_moves.pop()
+        self.pick = None
+        self._sandbox_refresh("Retry")
+
+    def _sandbox_refresh(self, label: str) -> None:
+        if self.sandbox_mode == "line":
+            shown = " ".join(self._line_sans()[: self.sandbox_ply]) or "the position before the move"
+            self.status.setText(f"{label}: {shown}")
+        elif label:
+            self.status.setText(label)
+        self.draw()
+        self._show_comment()
+
+    def _line_sans(self) -> list[str]:
+        board = chess.Board(self.sandbox_root)
+        names: list[str] = []
+        for uci in self.sandbox_line:
+            move = chess.Move.from_uci(uci)
+            if move not in board.legal_moves:
+                break
+            names.append(board.san(move))
+            board.push(move)
+        return names
+
+    def board_press(self, x: float, y: float) -> None:
+        if self.sandbox_mode != "retry" or self.sandbox_wait:
+            return
+        square = self._square_at(x, y)
+        if square is None:
+            return
+        board = chess.Board(self._fen())
+        side = chess.WHITE if self.sandbox_human == "w" else chess.BLACK
+        if board.turn != side:
+            return
+        piece = board.piece_at(square)
+        if self.pick is None:
+            if piece is not None and piece.color == side:
+                self.pick = square
+                self.draw()
+            return
+        chosen = None
+        for legal in board.legal_moves:
+            if legal.from_square == self.pick and legal.to_square == square:
+                if legal.promotion in (None, chess.QUEEN):
+                    chosen = legal if chosen is None or legal.promotion == chess.QUEEN else chosen
+        if chosen is None:
+            if piece is not None and piece.color == side:
+                self.pick = square
+            else:
+                self.pick = None
+            self.draw()
+            return
+        self.sandbox_moves.append(chosen.uci())
+        self.pick = None
+        self.draw()
+        self._show_comment()
+        self._ask_reply()
+
+    def _square_at(self, x: float, y: float) -> int | None:
+        width = max(self.board.width(), 64)
+        height = max(self.board.height(), 64)
+        square = max(8, min(width, height) // 8)
+        size = square * 8
+        origin_x = (width - size) // 2
+        origin_y = (height - size) // 2
+        file = int((x - origin_x) // square)
+        rank_row = int((y - origin_y) // square)
+        if not (0 <= file <= 7 and 0 <= rank_row <= 7):
+            return None
+        display_file = 7 - file if self.flip else file
+        display_rank = rank_row if self.flip else 7 - rank_row
+        return chess.square(display_file, display_rank)
+
+    def _ask_reply(self) -> None:
+        board = chess.Board(self._fen())
+        if board.is_game_over():
+            self.status.setText("That try ends the game.")
+            self._show_comment()
+            return
+        side = "w" if board.turn == chess.WHITE else "b"
+        if side == self.sandbox_human:
+            who = "White" if side == "w" else "Black"
+            self.status.setText(f"Your move, {who}.")
+            return
+        item = self._current_engine()
+        if not item:
+            self.status.setText("Add an engine to answer the try.")
+            return
+        fen = board.fen()
+        depth = int(self.depth_box.currentText())
+        self.sandbox_wait = True
+        self.status.setText("Engine is answering…")
+
+        def work() -> None:
+            engine = None
+            try:
+                engine = UciEngine(item["path"])
+                engine.handshake()
+                engine.configure(item.get("options") or {})
+                analysis = engine.analyze(fen, max(8, min(depth, 14)), None)
+                self.retry_sig.emit(analysis.bestmove or "")
+            except Exception as exc:
+                self.retry_sig.emit(f"error:{exc}")
+            finally:
+                if engine:
+                    engine.close()
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_retry(self, answer: str) -> None:
+        self.sandbox_wait = False
+        if self.sandbox_mode != "retry":
+            return
+        if answer.startswith("error:"):
+            self.status.setText(answer[6:])
+            return
+        board = chess.Board(self._fen())
+        try:
+            move = chess.Move.from_uci(answer)
+        except ValueError:
+            move = None
+        if move is None or move not in board.legal_moves:
+            self.status.setText("The engine did not answer with a legal move.")
+            return
+        san = board.san(move)
+        self.sandbox_moves.append(answer)
+        self.draw()
+        self._show_comment()
+        self.status.setText(f"Engine plays {san}.")
+
     def graph_click(self, x: float) -> None:
         if not self.reviews:
             return
@@ -872,8 +1172,22 @@ class App(QMainWindow):
             for part in review.comment.split("\n\n")
             if part.strip()
         )
+        coach = ""
+        for block in review.coach.split("\n\n"):
+            if ":" not in block:
+                continue
+            label, rest = block.split(":", 1)
+            coach += (
+                f"<p style='margin:8px 0 0 0; color:{DIM};'>{html.escape(label)}</p>"
+                f"<p style='margin:0 0 2px 0; color:{IVORY};'>{html.escape(rest.strip())}</p>"
+            )
+        banner = ""
+        if self.sandbox_mode == "line":
+            banner = f"<p style='margin:0 0 8px 0; color:{BRASS};'>Engine line, ply {self.sandbox_ply} of {len(self.sandbox_line)}. Forward steps through it.</p>"
+        elif self.sandbox_mode == "retry":
+            banner = f"<p style='margin:0 0 8px 0; color:{BRASS};'>Retry. Click a piece, then a square. The engine plays the other side.</p>"
         self.comment.setHtml(
-            f"<p style='margin:0 0 8px 0; color:{BRASS}; font-weight:600;'>{html.escape(head)}</p>{body}"
+            f"{banner}<p style='margin:0 0 8px 0; color:{BRASS}; font-weight:600;'>{html.escape(head)}</p>{body}{coach}"
         )
 
     def _paint_scores(self) -> None:
@@ -888,14 +1202,22 @@ class App(QMainWindow):
         white = side_accuracy(game.moves, self.reviews, "w")
         black = side_accuracy(game.moves, self.reviews, "b")
 
-        def line(name: str, value: float | None, count: int) -> str:
+        def stage_text(color: str) -> str:
+            stages = stage_accuracy(game.moves, self.reviews, color)
+            bits = []
+            for key, label in (("opening", "Open"), ("middlegame", "Mid"), ("endgame", "End")):
+                item = stages[key]
+                bits.append(f"{label} —" if item is None else f"{label} {item[0]:.0f}")
+            return "  ".join(bits)
+
+        def line(name: str, value: float | None, count: int, color: str) -> str:
             if value is None:
                 return name
             estimate = f"  ·  about {rating_estimate(value)}" if count >= 8 else ""
-            return f"{name}  {value:.1f}{estimate}"
+            return f"{name}  {value:.0f}{estimate}\n{stage_text(color)}"
 
-        self.white_acc.setText(line("White", white, sum(1 for move in game.moves if move.color == "w")))
-        self.black_acc.setText(line("Black", black, sum(1 for move in game.moves if move.color == "b")))
+        self.white_acc.setText(line("White", white, sum(1 for move in game.moves if move.color == "w"), "w"))
+        self.black_acc.setText(line("Black", black, sum(1 for move in game.moves if move.color == "b"), "b"))
         self._fill_moves()
         self._show_comment()
         self.draw()

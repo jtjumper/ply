@@ -63,6 +63,55 @@ for _line in BOOK_LINES:
         _seq = f"{_seq} {_mv}".strip()
         _BOOK.add(_seq)
 
+# Longest matching prefix wins. Short prefixes stay below the specific lines.
+OPENING_NAMES = (
+    ("e2e4 e7e5 g1f3 b8c6 f1b5 a7a6", "Ruy Lopez"),
+    ("e2e4 e7e5 g1f3 b8c6 f1b5 g8f6", "Berlin Defense"),
+    ("e2e4 e7e5 g1f3 b8c6 f1b5", "Ruy Lopez"),
+    ("e2e4 e7e5 g1f3 b8c6 f1c4 f8c5", "Italian Game"),
+    ("e2e4 e7e5 g1f3 b8c6 f1c4 g8f6", "Two Knights Defense"),
+    ("e2e4 e7e5 g1f3 b8c6 f1c4", "Italian Game"),
+    ("e2e4 e7e5 g1f3 b8c6 b1c3", "Four Knights"),
+    ("e2e4 e7e5 g1f3 b8c6", "King's Knight Opening"),
+    ("e2e4 e7e5 g1f3 g8f6", "Petrov Defense"),
+    ("e2e4 e7e5 g1f3 d7d6", "Philidor Defense"),
+    ("e2e4 e7e5 f2f4", "King's Gambit"),
+    ("e2e4 e7e5", "Open Game"),
+    ("e2e4 c7c5 g1f3 d7d6 d2d4 c5d4 f3d4 g8f6 b1c3 g7g6", "Sicilian Dragon"),
+    ("e2e4 c7c5 g1f3 d7d6 d2d4 c5d4 f3d4 g8f6 b1c3 a7a6", "Sicilian Najdorf"),
+    ("e2e4 c7c5 g1f3 b8c6 d2d4 c5d4 f3d4 g8f6 b1c3 e7e5", "Sicilian Sveshnikov"),
+    ("e2e4 c7c5 g1f3 e7e6 d2d4", "Sicilian Kan or Taimanov"),
+    ("e2e4 c7c5", "Sicilian Defense"),
+    ("e2e4 e7e6 d2d4 d7d5", "French Defense"),
+    ("e2e4 e7e6", "French Defense"),
+    ("e2e4 c7c6 d2d4 d7d5", "Caro-Kann"),
+    ("e2e4 c7c6", "Caro-Kann"),
+    ("e2e4 d7d5", "Scandinavian Defense"),
+    ("e2e4 d7d6", "Pirc Defense"),
+    ("e2e4 g8f6", "Alekhine Defense"),
+    ("e2e4 g7g6", "Modern Defense"),
+    ("e2e4", "King's Pawn"),
+    ("d2d4 d7d5 c2c4 e7e6", "Queen's Gambit Declined"),
+    ("d2d4 d7d5 c2c4 c7c6 g1f3 g8f6 b1c3 d5c4", "Slav Defense"),
+    ("d2d4 d7d5 c2c4 c7c6", "Slav Defense"),
+    ("d2d4 d7d5 c2c4", "Queen's Gambit"),
+    ("d2d4 g8f6 c2c4 e7e6 b1c3 f8b4", "Nimzo-Indian"),
+    ("d2d4 g8f6 c2c4 e7e6", "Indian Defense"),
+    ("d2d4 g8f6 c2c4 g7g6 b1c3 f8g7 e2e4", "King's Indian"),
+    ("d2d4 g8f6 c2c4 g7g6", "King's Indian or Grünfeld"),
+    ("d2d4 g8f6 c2c4", "Indian Defense"),
+    ("d2d4 d7d5", "Queen's Pawn"),
+    ("d2d4 f7f5", "Dutch Defense"),
+    ("d2d4", "Queen's Pawn"),
+    ("c2c4 e7e5", "English Opening"),
+    ("c2c4 c7c5", "English, Symmetrical"),
+    ("c2c4 g8f6", "English Opening"),
+    ("c2c4", "English Opening"),
+    ("g1f3 d7d5", "Réti"),
+    ("g1f3 g8f6", "Réti or King's Indian Attack"),
+    ("g1f3", "Réti"),
+)
+
 VALUES = {
     chess.PAWN: 1,
     chess.KNIGHT: 3,
@@ -108,6 +157,32 @@ PRIMARY_OPTIONS = set(OPTION_ORDER) | {"Contempt", "Move Overhead", "Slow Mover"
 
 def in_book(uci_moves: list[str]) -> bool:
     return " ".join(uci_moves) in _BOOK
+
+
+def opening_name(uci_moves: list[str]) -> str | None:
+    seq = " ".join(uci_moves)
+    found = None
+    found_len = -1
+    for prefix, name in OPENING_NAMES:
+        if seq == prefix or seq.startswith(prefix + " "):
+            if len(prefix) > found_len:
+                found = name
+                found_len = len(prefix)
+    return found
+
+
+def game_phase(fen: str, ply: int) -> str:
+    """Opening is the first 8 moves. Endgame is when the pieces left are worth a queen or less."""
+    board = chess.Board(fen)
+    value = 0
+    for color in (chess.WHITE, chess.BLACK):
+        for piece_type, worth in ((chess.KNIGHT, 3), (chess.BISHOP, 3), (chess.ROOK, 5), (chess.QUEEN, 9)):
+            value += worth * len(board.pieces(piece_type, color))
+    if value <= 13:
+        return "endgame"
+    if ply < 16:
+        return "opening"
+    return "middlegame"
 
 
 def standard_start(fen: str) -> bool:
@@ -241,6 +316,8 @@ class ReviewMove:
     best_uci: str | None
     best_san: str | None
     pv_san: str
+    pv_uci: list[str]
+    coach: str
     comment: str
 
 
@@ -792,7 +869,127 @@ def _comment(
     return "\n\n".join(part for part in (head, numbers, alternative) if part)
 
 
-def classify_move(move: ParsedMove, before_cp: float, after_cp: float, before: Analysis | None, book: bool) -> ReviewMove:
+def _attacked_enemies(board: chess.Board, square: chess.Square) -> list[str]:
+    piece = board.piece_at(square)
+    if piece is None:
+        return []
+    found: list[tuple[int, str]] = []
+    for target_square in board.attacks(square):
+        target = board.piece_at(target_square)
+        if target is None or target.color == piece.color:
+            continue
+        found.append((VALUES[target.piece_type], f"{_piece_name(target.piece_type)} on {chess.square_name(target_square)}"))
+    found.sort(reverse=True)
+    names: list[str] = []
+    for _, label in found:
+        if label not in names:
+            names.append(label)
+    return names[:3]
+
+
+def coach_text(
+    move: ParsedMove,
+    klass: str,
+    loss: float,
+    before_cp: float,
+    after_cp: float,
+    best_uci: str | None,
+    best_san: str | None,
+    book: bool,
+    opening: str | None,
+    ply: int,
+) -> str:
+    after = chess.Board(move.after)
+    played = chess.Move.from_uci(move.uci)
+    color = chess.WHITE if move.color == "w" else chess.BLACK
+    player_after = after_cp if move.color == "w" else -after_cp
+    mate_after = _mate_distance(after_cp)
+
+    if after.is_checkmate():
+        threats = "Checkmate. There is no reply."
+    elif mate_after and player_after < 0:
+        span = "Mate in 1" if mate_after == 1 else f"Mate in {mate_after}"
+        threats = f"{span} is on the board for the opponent."
+    else:
+        bits: list[str] = []
+        if after.is_check():
+            bits.append("The king is in check.")
+        loose = _loose(after, color)
+        if loose:
+            verb = "is" if len(loose) == 1 else "are"
+            bits.append(f"The {_join_pieces(loose)} {verb} loose.")
+        threats = " ".join(bits) if bits else "No check, and nothing of value is hanging."
+
+    hits = _attacked_enemies(after, played.to_square)
+    piece = after.piece_at(played.to_square)
+    piece_name = _piece_name(piece.piece_type) if piece else "piece"
+    if hits:
+        targets = f"The {piece_name} on {chess.square_name(played.to_square)} attacks the {_join_pieces(hits)}."
+    else:
+        targets = f"The {piece_name} does not attack an enemy piece from {chess.square_name(played.to_square)}."
+    if best_uci and best_san and _bare(best_san) != _bare(move.san):
+        trial = chess.Board(move.before)
+        try:
+            best = chess.Move.from_uci(best_uci)
+        except ValueError:
+            best = None
+        if best and best in trial.legal_moves:
+            trial.push(best)
+            landed = trial.piece_at(best.to_square)
+            best_hits = _attacked_enemies(trial, best.to_square) if landed else []
+            if best_hits:
+                targets += f" {best_san} would attack the {_join_pieces(best_hits)}."
+            elif trial.is_check():
+                targets += f" {best_san} would give check."
+
+    if book and opening:
+        theory = f"{opening}. This move is still in the main lines Ply knows."
+    elif book:
+        theory = "This move is still in the main lines Ply knows."
+    elif opening and ply < 24:
+        theory = f"Left the {opening}. It is no longer in those main lines."
+    elif ply < 16:
+        theory = "Out of the opening book."
+    else:
+        theory = "Past the opening. The name of the line no longer decides the move."
+
+    if klass in {"brilliant", "great", "mistake", "blunder", "miss"} or loss >= 10:
+        moment = f"Yes. {LABELS[klass]}. The win chance moves {loss:.0f} points."
+    else:
+        moment = "No. The evaluation stays in the same shape."
+
+    return "\n\n".join(
+        (
+            f"Threats: {threats}",
+            f"Targets: {targets}",
+            f"Theory: {theory}",
+            f"Key moment: {moment}",
+        )
+    )
+
+
+def is_key_moment(review: ReviewMove) -> bool:
+    return review.klass in {"brilliant", "great", "mistake", "blunder", "miss"} or review.loss >= 10
+
+
+def stage_accuracy(moves: list[ParsedMove], reviews: list[ReviewMove], color: str) -> dict[str, tuple[float, int] | None]:
+    buckets: dict[str, list[float]] = {"opening": [], "middlegame": [], "endgame": []}
+    for index, (move, review) in enumerate(zip(moves, reviews)):
+        if move.color != color:
+            continue
+        buckets[game_phase(move.before, index)].append(review.accuracy)
+    return {name: ((sum(values) / len(values), len(values)) if values else None) for name, values in buckets.items()}
+
+
+def classify_move(
+    move: ParsedMove,
+    before_cp: float,
+    after_cp: float,
+    before: Analysis | None,
+    book: bool,
+    opening: str | None = None,
+    ply: int = 0,
+) -> ReviewMove:
     win_before = player_win(before_cp, move.color)
     win_after = player_win(after_cp, move.color)
     loss = max(0.0, win_before - win_after)
@@ -838,7 +1035,8 @@ def classify_move(move: ParsedMove, before_cp: float, after_cp: float, before: A
         klass = "miss"
     scored = 0.0 if played_best or klass in {"forced", "book"} else loss
     best_san = play_san(move.before, best_uci) if best_uci else None
-    pv = pv_san(move.before, before.lines[0].pv) if before and before.lines else ""
+    pv_moves = before.lines[0].pv[:8] if before and before.lines else []
+    pv = pv_san(move.before, pv_moves)
     return ReviewMove(
         klass=klass,
         accuracy=move_accuracy(scored),
@@ -848,6 +1046,8 @@ def classify_move(move: ParsedMove, before_cp: float, after_cp: float, before: A
         best_uci=best_uci,
         best_san=best_san,
         pv_san=pv,
+        pv_uci=list(pv_moves),
+        coach=coach_text(move, klass, loss, before_cp, after_cp, best_uci, best_san, book, opening, ply),
         comment=_comment(move, klass, before_cp, after_cp, best_uci, best_san, pv, win_before, win_after),
     )
 
@@ -886,6 +1086,8 @@ def review_game(game: GameData, engine: UciEngine, depth: int, on_progress, stop
                     evals[index][0],
                     evals[index - 1][1],
                     from_start and in_book(seq),
+                    opening_name(seq) if from_start else None,
+                    index - 1,
                 )
             )
         on_progress(reviews, index + 1, len(positions))
@@ -938,6 +1140,12 @@ def self_test(engine_path: str) -> None:
     assert reviews[5].klass == "blunder", reviews[5]
     assert "mate" in reviews[5].comment.lower(), reviews[5].comment
     assert "Better was" in reviews[5].comment, reviews[5].comment
+    assert "Mate in 1" in reviews[5].coach, reviews[5].coach
+    assert "Open Game" in reviews[5].coach, reviews[5].coach
+    assert "Key moment" in reviews[5].coach
+    black = stage_accuracy(games[0].moves, reviews, "b")
+    assert black["opening"] is not None and black["opening"][0] < 80
+    assert black["endgame"] is None
     assert reviews[6].klass in {"best", "great", "forced", "brilliant"}
     print(reviews[5].comment)
     print("---")
