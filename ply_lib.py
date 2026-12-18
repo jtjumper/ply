@@ -563,30 +563,233 @@ def terminal_white_cp(fen: str) -> float | None:
     return 0.0
 
 
-def _comment(klass: str, san: str, best: str | None, before: float, after: float) -> str:
-    swing = f"{format_eval(before)} to {format_eval(after)}"
-    alt = best if best and best != san else None
-    if klass == "brilliant":
-        return f"{san} gives material away and still holds. The eval stays honest ({swing})."
-    if klass == "great":
-        return f"{san} is the move that matters. The alternatives fall off."
-    if klass == "best":
-        return f"{san} matches the engine."
-    if klass == "excellent":
-        return f"{san} keeps nearly all of the evaluation." + (f" {alt} was the top choice." if alt else "")
-    if klass == "good":
-        return f"{san} is sound." + (f" {alt} was a shade cleaner." if alt else "")
-    if klass == "inaccuracy":
-        return f"{san} lets a little go." + (f" {alt} was more precise ({swing})." if alt else f" ({swing}).")
-    if klass == "mistake":
-        return f"{san} is a real slip." + (f" {alt} was the move ({swing})." if alt else f" ({swing}).")
-    if klass == "blunder":
-        return f"{san} drops the position ({swing})." + (f" {alt} was required." if alt else "")
-    if klass == "miss":
-        return f"{san} walks past {alt}." if alt else f"{san} walks past the critical move."
-    if klass == "book":
-        return f"{san} is theory."
-    return f"{san} is the only legal move."
+def _piece_name(piece_type: chess.PieceType) -> str:
+    return {
+        chess.PAWN: "pawn",
+        chess.KNIGHT: "knight",
+        chess.BISHOP: "bishop",
+        chess.ROOK: "rook",
+        chess.QUEEN: "queen",
+        chess.KING: "king",
+    }[piece_type]
+
+
+def _bare(san: str) -> str:
+    return san.replace("+", "").replace("#", "").replace("!", "").replace("?", "")
+
+
+def _mate_distance(cp: float) -> int | None:
+    mag = abs(cp)
+    if mag >= 100000:
+        return 0
+    if mag >= 9000:
+        return max(1, round((100000 - mag) / 10))
+    return None
+
+
+def _loose(board: chess.Board, color: chess.Color) -> list[str]:
+    """Pieces of `color` that are attacked and either undefended or underpriced."""
+    enemy = not color
+    found: list[tuple[int, str]] = []
+    for square, piece in board.piece_map().items():
+        if piece.color != color or piece.piece_type == chess.KING:
+            continue
+        attackers = board.attackers(enemy, square)
+        if not attackers:
+            continue
+        defenders = board.attackers(color, square)
+        cheapest = min(VALUES[board.piece_at(origin).piece_type] for origin in attackers)
+        if defenders and cheapest >= VALUES[piece.piece_type]:
+            continue
+        found.append((VALUES[piece.piece_type], f"{_piece_name(piece.piece_type)} on {chess.square_name(square)}"))
+    found.sort(key=lambda item: item[0], reverse=True)
+    names: list[str] = []
+    for _, label in found:
+        if label not in names:
+            names.append(label)
+    return names[:2]
+
+
+def _join_pieces(items: list[str]) -> str:
+    if len(items) == 1:
+        return items[0]
+    return f"{items[0]} and the {items[1]}"
+
+
+def _played_event(board: chess.Board, move: chess.Move) -> str:
+    """What the move does, as a verb phrase with no SAN."""
+    if board.is_castling(move):
+        return "castles"
+    victim = board.piece_at(move.to_square)
+    en_passant = board.is_en_passant(move)
+    after = board.copy(stack=False)
+    after.push(move)
+    bits: list[str] = []
+    if victim is not None or en_passant:
+        taken = "pawn" if en_passant or victim is None or victim.piece_type == chess.PAWN else _piece_name(victim.piece_type)
+        bits.append(f"takes the {taken} on {chess.square_name(move.to_square)}")
+    if move.promotion:
+        bits.append(f"promotes to a {_piece_name(move.promotion)}")
+    if after.is_checkmate():
+        bits.append("mates")
+    elif after.is_check():
+        bits.append("gives check")
+    if not bits:
+        return ""
+    if len(bits) == 1:
+        return bits[0]
+    return f"{bits[0]} and {bits[1]}"
+
+
+def _best_detail(fen: str, best_uci: str) -> str:
+    board = chess.Board(fen)
+    try:
+        move = chess.Move.from_uci(best_uci)
+    except ValueError:
+        return ""
+    if move not in board.legal_moves:
+        return ""
+    piece = board.piece_at(move.from_square)
+    if piece is None:
+        return ""
+    name = _piece_name(piece.piece_type)
+    origin = chess.square_name(move.from_square)
+    victim = board.piece_at(move.to_square)
+    en_passant = board.is_en_passant(move)
+    castle = board.is_castling(move)
+    sacrifice = is_sacrifice(board, move)
+    was_loose = any(origin in label for label in _loose(board, piece.color))
+    board.push(move)
+    if board.is_checkmate():
+        if victim is not None:
+            return f"It takes the {_piece_name(victim.piece_type)} on {chess.square_name(move.to_square)} and mates."
+        return "It is checkmate."
+    if castle:
+        return "It gets the king off the center."
+    if victim is not None or en_passant:
+        taken = "pawn" if en_passant or victim is None or victim.piece_type == chess.PAWN else _piece_name(victim.piece_type)
+        check = " with check" if board.is_check() else ""
+        verb = "gives up the piece but takes" if sacrifice else "takes"
+        return f"It {verb} the {taken} on {chess.square_name(move.to_square)}{check}."
+    if move.promotion:
+        check = " with check" if board.is_check() else ""
+        return f"The pawn promotes to a {_piece_name(move.promotion)}{check}."
+    if board.is_check():
+        return f"The {name} checks from {chess.square_name(move.to_square)}."
+    if was_loose:
+        return f"The {name} steps off {origin}, where it was loose."
+    threats: list[tuple[int, chess.PieceType, chess.Square]] = []
+    for square in board.attacks(move.to_square):
+        target = board.piece_at(square)
+        if target is None or target.color == piece.color or target.piece_type == chess.KING:
+            continue
+        if VALUES[target.piece_type] > VALUES[piece.piece_type]:
+            threats.append((VALUES[target.piece_type], target.piece_type, square))
+    if threats:
+        _, kind, square = max(threats)
+        return f"The {name} attacks the {_piece_name(kind)} on {chess.square_name(square)}."
+    return ""
+
+
+def _comment(
+    move: ParsedMove,
+    klass: str,
+    before_cp: float,
+    after_cp: float,
+    best_uci: str | None,
+    best_san: str | None,
+    pv: str,
+    win_before: float,
+    win_after: float,
+) -> str:
+    board = chess.Board(move.before)
+    played = chess.Move.from_uci(move.uci)
+    after = chess.Board(move.after)
+    color = chess.WHITE if move.color == "w" else chess.BLACK
+    event = _played_event(board, played)
+    player_before = before_cp if move.color == "w" else -before_cp
+    player_after = after_cp if move.color == "w" else -after_cp
+    mate_after = _mate_distance(after_cp)
+    mate_against = mate_after is not None and player_after < 0 and not after.is_checkmate()
+    before_loose = _loose(board, color)
+    after_loose = _loose(after, color)
+    new_loose = [label for label in after_loose if label not in before_loose]
+    still_loose = [label for label in after_loose if label in before_loose]
+
+    san = move.san
+    if after.is_checkmate():
+        head = f"{san} is checkmate."
+    elif mate_against:
+        span = "mate in 1" if mate_after == 1 else f"mate in {mate_after}"
+        head = f"{san} {event}, but it allows {span}." if event else f"{san} allows {span}."
+    elif klass == "forced":
+        if board.is_check():
+            head = f"{san} is the only legal answer to the check."
+        else:
+            head = f"{san} is the only legal move."
+        if event and "check" in event:
+            head = f"{san} is the only legal move, and it {event}."
+    elif klass == "brilliant":
+        head = f"{san} {event}. Giving the material up is still best." if event else f"{san} gives up material, and it is still the best move."
+    elif klass == "great":
+        head = f"{san} {event}. Other tries give the advantage back." if event else f"{san} is the move that holds the advantage. Other tries give it back."
+    elif klass == "best":
+        head = f"{san} {event}. The engine's first choice." if event else f"{san} is the engine's first choice."
+    elif klass == "book":
+        head = f"{san} is book, and it {event}." if event else f"{san} is book."
+    elif klass == "excellent":
+        head = f"{san} {event}. Almost nothing is lost." if event else f"{san} is nearly the best move."
+    elif klass == "good":
+        head = f"{san} {event}." if event else f"{san} is playable."
+        head += " A cleaner move was on the board." if event else " It is a little short of the top move."
+    elif klass == "miss":
+        missed = best_san or "the critical move"
+        head = f"{san} {event}, and misses {missed}." if event else f"{san} misses {missed}."
+    elif klass == "inaccuracy":
+        head = f"{san} {event}, and that is a little imprecise." if event else f"{san} is a little imprecise."
+    elif klass == "mistake":
+        head = f"{san} {event}, and that is a mistake." if event else f"{san} is a mistake."
+    else:
+        head = f"{san} {event}, and that is a blunder." if event else f"{san} is a blunder."
+
+    if klass in {"inaccuracy", "mistake", "blunder", "miss"} and not mate_against and not after.is_checkmate():
+        if new_loose:
+            head += f" It leaves the {_join_pieces(new_loose)} loose."
+        elif still_loose and (player_before - player_after) >= 80:
+            verb = "is" if len(still_loose) == 1 else "are"
+            head += f" The {_join_pieces(still_loose)} {verb} still loose."
+
+    who = "White" if move.color == "w" else "Black"
+    if after.is_checkmate():
+        numbers = f"{who} finishes the game. It was already {format_eval(player_before)}."
+    else:
+        numbers = (
+            f"{who}'s chances go from {win_before:.0f}% to {win_after:.0f}% "
+            f"({format_eval(player_before)} → {format_eval(player_after)})."
+        )
+
+    same = bool(best_san) and _bare(best_san) == _bare(san)
+    alternative = ""
+    if best_san and not same:
+        if klass in {"inaccuracy", "mistake", "blunder", "miss"}:
+            alternative = f"Better was {best_san}."
+        elif klass == "book":
+            alternative = f"The engine prefers {best_san} at this depth."
+        else:
+            alternative = f"The engine's first choice was {best_san}."
+        if best_uci:
+            detail = _best_detail(move.before, best_uci)
+            if detail:
+                alternative += " " + detail
+        shown = " ".join(pv.split()[:6]) if pv else ""
+        if shown and _bare(shown.split()[0]) == _bare(best_san) and shown != best_san:
+            alternative += f" Line: {shown}."
+    elif pv and klass in {"best", "great", "brilliant", "book", "excellent"}:
+        shown = " ".join(pv.split()[:6])
+        if shown and _bare(shown.split()[0]) == _bare(san) and len(shown.split()) > 1:
+            alternative = f"Line: {shown}."
+
+    return "\n\n".join(part for part in (head, numbers, alternative) if part)
 
 
 def classify_move(move: ParsedMove, before_cp: float, after_cp: float, before: Analysis | None, book: bool) -> ReviewMove:
@@ -645,7 +848,7 @@ def classify_move(move: ParsedMove, before_cp: float, after_cp: float, before: A
         best_uci=best_uci,
         best_san=best_san,
         pv_san=pv,
-        comment=_comment(klass, move.san, best_san, before_cp, after_cp),
+        comment=_comment(move, klass, before_cp, after_cp, best_uci, best_san, pv, win_before, win_after),
     )
 
 
@@ -733,7 +936,12 @@ def self_test(engine_path: str) -> None:
     assert len(reviews) == 7
     # 3... Nf6 walks into mate.
     assert reviews[5].klass == "blunder", reviews[5]
+    assert "mate" in reviews[5].comment.lower(), reviews[5].comment
+    assert "Better was" in reviews[5].comment, reviews[5].comment
     assert reviews[6].klass in {"best", "great", "forced", "brilliant"}
+    print(reviews[5].comment)
+    print("---")
+    print(reviews[6].comment)
     print(f"ok {identity.name} grades={[item.klass for item in reviews]}")
 
 

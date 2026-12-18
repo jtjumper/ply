@@ -76,8 +76,8 @@ jobs:
           merge-multiple: true
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.3.1
-          name: Ply 0.3.1
+          tag_name: v0.3.2
+          name: Ply 0.3.2
           make_latest: true
           files: |
             dist/Ply-x86_64.AppImage

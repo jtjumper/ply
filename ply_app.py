@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import json
 import math
 import os
@@ -335,7 +336,7 @@ class App(QMainWindow):
         side.addWidget(self.black_acc)
         self.comment = QTextEdit()
         self.comment.setReadOnly(True)
-        self.comment.setFixedHeight(118)
+        self.comment.setFixedHeight(200)
         side.addWidget(self.comment)
         self.graph = GraphView(self)
         side.addWidget(self.graph)
@@ -786,11 +787,24 @@ class App(QMainWindow):
         self.go(index - 1)
 
     def _show_comment(self) -> None:
-        if self.reviews and 0 <= self.cursor < len(self.reviews):
-            review = self.reviews[self.cursor]
-            self.comment.setPlainText(f"{LABELS[review.klass]}\n{review.comment}")
-        else:
+        if not (self.reviews and 0 <= self.cursor < len(self.reviews)):
             self.comment.clear()
+            return
+        review = self.reviews[self.cursor]
+        bits = [LABELS[review.klass]]
+        if review.klass not in {"book", "forced"}:
+            bits.append(f"{review.accuracy:.0f}% accurate")
+        if review.loss >= 1:
+            bits.append(f"−{review.loss:.0f} win chance")
+        head = " · ".join(bits)
+        body = "".join(
+            f"<p style='margin:0 0 8px 0; color:{IVORY};'>{html.escape(part)}</p>"
+            for part in review.comment.split("\n\n")
+            if part.strip()
+        )
+        self.comment.setHtml(
+            f"<p style='margin:0 0 8px 0; color:{BRASS}; font-weight:600;'>{html.escape(head)}</p>{body}"
+        )
 
     def _paint_scores(self) -> None:
         game = self.game
