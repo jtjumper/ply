@@ -51,6 +51,7 @@ jobs:
             --add-binary "stockfish.exe;." `
             --hidden-import ply_lib `
             --hidden-import pieces `
+            --hidden-import traps `
             --hidden-import PySide6.QtSvg `
             --collect-all PySide6 `
             --collect-all shiboken6 `
@@ -76,8 +77,8 @@ jobs:
           merge-multiple: true
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.3.2
-          name: Ply 0.3.2
+          tag_name: v0.3.3
+          name: Ply 0.3.3
           make_latest: true
           files: |
             dist/Ply-x86_64.AppImage

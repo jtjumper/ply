@@ -1,6 +1,6 @@
 # Ply
 
-Desktop chess game review. Open a PGN, pick any UCI engine, and grade the moves. Each note says what the move did, how the eval and win chance moved, and the better line when there is one.
+Desktop chess game review. Open a PGN, pick any UCI engine, and grade the moves. **Traps** loads famous opening traps onto the board. Each note says what the move did, how the eval and win chance moved, and the better line when there is one.
 
 The window is Python and Qt (PySide6). It does not use a browser.
 

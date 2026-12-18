@@ -41,6 +41,7 @@ from PySide6.QtWidgets import (
 )
 
 from pieces import PIECES
+from traps import TRAPS
 from ply_lib import (
     LABELS,
     MARKS,
@@ -222,6 +223,7 @@ class App(QMainWindow):
         self.game_index = 0
         self.cursor = -1
         self.reviews: list[ReviewMove] | None = None
+        self.trap_note: str | None = None
         self.flip = False
         self.show_best = True
         self.stop_flag = threading.Event()
@@ -253,6 +255,9 @@ class App(QMainWindow):
         open_btn = QPushButton("Open PGN")
         open_btn.clicked.connect(self.open_pgn)
         bar.addWidget(open_btn)
+        traps_btn = QPushButton("Traps")
+        traps_btn.clicked.connect(self.open_traps)
+        bar.addWidget(traps_btn)
         self.engine_box = QComboBox()
         self.engine_box.setMinimumWidth(220)
         self.engine_box.currentIndexChanged.connect(self._select_engine)
@@ -539,7 +544,66 @@ class App(QMainWindow):
         if not games:
             QMessageBox.critical(self, "Ply", "No games in that file.")
             return
+        self.trap_note = None
         self._load_games(games, Path(path).name)
+
+    def open_traps(self) -> None:
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Opening traps")
+        dialog.resize(760, 480)
+        layout = QVBoxLayout(dialog)
+        row = QHBoxLayout()
+        box = QListWidget()
+        box.setMinimumWidth(240)
+        for trap in TRAPS:
+            box.addItem(f"{trap.name}   {trap.winner}")
+        box.setCurrentRow(0)
+        detail = QTextEdit()
+        detail.setReadOnly(True)
+
+        def show() -> None:
+            trap = TRAPS[box.currentRow()]
+            detail.setHtml(
+                f"<p style='margin:0 0 8px 0; color:{BRASS}; font-weight:600;'>{html.escape(trap.name)}</p>"
+                f"<p style='margin:0 0 8px 0; color:{DIM};'>{html.escape(trap.opening)} · {html.escape(trap.winner)} wins</p>"
+                f"<p style='margin:0; color:{IVORY};'>{html.escape(trap.idea)}</p>"
+            )
+
+        box.currentRowChanged.connect(lambda _index: show())
+        show()
+        row.addWidget(box)
+        row.addWidget(detail, 1)
+        layout.addLayout(row, 1)
+        buttons = QHBoxLayout()
+        load_btn = QPushButton("Load")
+        load_btn.setObjectName("brass")
+
+        def load() -> None:
+            row_index = box.currentRow()
+            if row_index < 0:
+                return
+            self._load_trap(TRAPS[row_index])
+            dialog.accept()
+
+        load_btn.clicked.connect(load)
+        box.itemDoubleClicked.connect(lambda _item: load())
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(dialog.reject)
+        buttons.addWidget(load_btn)
+        buttons.addWidget(close_btn)
+        buttons.addStretch(1)
+        layout.addLayout(buttons)
+        dialog.exec()
+
+    def _load_trap(self, trap) -> None:
+        games = load_pgn(trap.pgn)
+        if not games:
+            QMessageBox.critical(self, "Ply", f"{trap.name} did not load.")
+            return
+        self.trap_note = trap.idea
+        self._load_games(games, f"{trap.name} · {trap.winner} wins")
+        if self.game and self.game.moves:
+            self.go(len(self.game.moves) - 1)
 
     def _load_games(self, games: list[GameData], label: str) -> None:
         self.games = games
@@ -788,7 +852,13 @@ class App(QMainWindow):
 
     def _show_comment(self) -> None:
         if not (self.reviews and 0 <= self.cursor < len(self.reviews)):
-            self.comment.clear()
+            if self.trap_note and self.game:
+                self.comment.setHtml(
+                    f"<p style='margin:0 0 8px 0; color:{BRASS}; font-weight:600;'>Opening trap</p>"
+                    f"<p style='margin:0; color:{IVORY};'>{html.escape(self.trap_note)}</p>"
+                )
+            else:
+                self.comment.clear()
             return
         review = self.reviews[self.cursor]
         bits = [LABELS[review.klass]]
